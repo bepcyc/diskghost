@@ -392,7 +392,15 @@ pub(crate) fn local_mounts_from(info: &str) -> Vec<LocalMount> {
         // that is (or could be) listed whole: counting it would count the
         // same data twice.
         .filter(|m| m.root == "/")
-        .filter(|m| !is_remote_fs(&m.fstype) && is_storage_fs(&m.fstype))
+        .filter(|m| {
+            !is_remote_fs(&m.fstype)
+                && (is_storage_fs(&m.fstype)
+                    // Inside a container the writable root is overlayfs. It
+                    // is the storage the scan can actually see there, unlike
+                    // a Docker `merged` mount on the host, which only slices
+                    // a filesystem already listed as its own drive.
+                    || (m.fstype == "overlay" && m.mount_point == Path::new("/")))
+        })
     {
         match slots.get(&m.dev) {
             Some(&i) => out[i].mounts.push(m.mount_point),
@@ -1156,6 +1164,25 @@ mod tests {
     }
 
     #[test]
+    fn a_container_overlay_root_is_a_drive_but_a_host_merged_mount_is_not() {
+        let m = local_mounts_from(
+            "1 0 0:132 / / rw,relatime - overlay overlay rw,lowerdir=/x\n\
+             2 1 0:133 / /proc rw - proc proc rw\n",
+        );
+        assert_eq!(m.len(), 1);
+        assert_eq!(m[0].mount_point, Path::new("/"));
+        assert_eq!(m[0].fstype, "overlay");
+
+        let m = local_mounts_from(
+            "1 0 8:1 / / rw - ext4 /dev/sda1 rw\n\
+             2 1 0:132 / /var/lib/docker/merged rw - overlay overlay rw,lowerdir=/x\n",
+        );
+        assert_eq!(m.len(), 1);
+        assert_eq!(m[0].mount_point, Path::new("/"));
+        assert_eq!(m[0].fstype, "ext4");
+    }
+
+    #[test]
     fn local_mounts_never_list_pseudo_remote_or_sliced_filesystems() {
         let m = local_mounts_from(MOUNTINFO);
         let points: Vec<&Path> = m.iter().map(|m| m.mount_point.as_path()).collect();
@@ -1191,7 +1218,9 @@ mod tests {
         let mut devs = HashSet::new();
         for e in &m {
             assert!(
-                REAL_FS.contains(&e.fstype.as_str()) || e.fstype.starts_with("fuse."),
+                REAL_FS.contains(&e.fstype.as_str())
+                    || e.fstype.starts_with("fuse.")
+                    || (e.fstype == "overlay" && e.mount_point == Path::new("/")),
                 "{e:?}"
             );
             assert!(!is_remote_fs(&e.fstype), "{e:?}");
