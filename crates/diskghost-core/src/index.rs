@@ -1097,19 +1097,33 @@ pub fn index_remote(
     mode: crate::remote::AgentMode,
     progress: &Progress,
 ) -> io::Result<ScanSummary> {
-    let (host, _) = crate::remote::parse_ssh_url(url)
-        .map_err(|e| io::Error::new(io::ErrorKind::InvalidInput, e))?;
     // The binary is read only when it may be uploaded.
     let bin = match mode {
         crate::remote::AgentMode::Auto => crate::remote::AgentBinary::current(),
         crate::remote::AgentMode::Never => None,
     };
+    index_remote_using(idx, url, mode, bin.as_ref(), progress)
+}
+
+/// [`index_remote`] offering `bin` as the agent (`None`: the shell tier,
+/// with a note saying why). Front-ends whose own binary cannot serve the
+/// agent protocol (the GUI) pass their CLI sidecar here instead of accepting
+/// the shell fallback `AgentBinary::current()` would produce.
+pub fn index_remote_using(
+    idx: &Index,
+    url: &str,
+    mode: crate::remote::AgentMode,
+    bin: Option<&crate::remote::AgentBinary>,
+    progress: &Progress,
+) -> io::Result<ScanSummary> {
+    let (host, _) = crate::remote::parse_ssh_url(url)
+        .map_err(|e| io::Error::new(io::ErrorKind::InvalidInput, e))?;
     remote_scan_with(
         idx,
         url,
         &crate::remote::SshExec::new(&host),
         mode,
-        bin.as_ref(),
+        bin,
         progress,
     )
 }

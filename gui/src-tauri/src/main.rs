@@ -7,8 +7,8 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, RwLock};
 
 use diskghost_core::{
-    diff, disk_space, find_duplicates_cached, index_remote, index_scan, is_mount_point, reclaim,
-    remove_path, validate_globs, DiffReport, DirSize, DupGroup, FileStats, HashCache, Index,
+    diff, disk_space, find_duplicates_cached, index_remote_using, index_scan, is_mount_point,
+    reclaim, remove_path, validate_globs, DiffReport, DirSize, DupGroup, FileStats, HashCache, Index,
     Options, Progress, ReclaimAction, ReclaimReport, RemoveMode, RemoveReport, Role, ScanReport,
     ScanSummary, ScanTree, Snapshot, CHECKPOINT_INTERVAL, FIND_DEFAULT_LIMIT, FIND_MAX_LIMIT,
 };
@@ -1373,14 +1373,13 @@ async fn add_location(
                     .and_then(|s| idx.configure(&s.uuid, None, "local").map(|()| s))
             }
             LocationTarget::Remote { url, host } => {
-                // `index_remote` picks the agent itself (`AgentBinary::current`
-                // is the GUI binary, which cannot serve the protocol): on
-                // `auto` the hello check falls back to the host's shell tools
-                // and `agent_note` on the summary says why.
-                index_remote(&idx, &url, mode, &running.progress).and_then(|s| {
-                    idx.configure(&s.uuid, None, &format!("ssh://{host}"))
-                        .map(|()| s)
-                })
+                let bin = agent_binary();
+                index_remote_using(&idx, &url, mode, bin.as_ref(), &running.progress).and_then(
+                    |s| {
+                        idx.configure(&s.uuid, None, &format!("ssh://{host}"))
+                            .map(|()| s)
+                    },
+                )
             }
         }
         .map_err(|e| e.to_string())
