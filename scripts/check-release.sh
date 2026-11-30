@@ -25,8 +25,9 @@ for v in "$ws" "$gui_cargo" "$tauri"; do
     fi
 done
 
-# The release remote is `fork` when this is a personal fork, else `origin`.
-remote=$(git remote | grep -x fork || echo origin)
+# The release remote is `forgejo` for the self-hosted binary release, `fork`
+# when this is a personal GitHub fork, else `origin` (the Forgejo CI clone itself).
+remote=$(git remote | grep -x forgejo || git remote | grep -x fork || echo origin)
 git fetch --quiet --no-tags "$remote" main
 git merge-base --is-ancestor HEAD FETCH_HEAD || {
     echo "FAIL: HEAD is not reachable from $remote/main — merge the release branch first" >&2
