@@ -22,6 +22,13 @@ RUN apt-get update \
 RUN rustup target add x86_64-unknown-linux-musl \
  && cargo install tauri-cli --version '^2.0' --locked
 
+# rust-toolchain.toml asks for `stable`; make that exact rustup toolchain and
+# its musl target exist too, or the first job downloads a fresh stable toolchain
+# without musl and the CLI sidecar silently degrades to glibc.
+RUN rustup toolchain install stable --profile minimal \
+ && rustup target add --toolchain stable x86_64-unknown-linux-musl \
+ && rustup default stable
+
 RUN rustc --version \
  && cargo --version \
  && cargo tauri --version \

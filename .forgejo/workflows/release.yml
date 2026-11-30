@@ -21,6 +21,7 @@ jobs:
         run: |
           cd src
           ./scripts/check-release.sh "${GITHUB_REF_NAME}"
+          rustup target add x86_64-unknown-linux-musl
           cargo fmt --all --check
           cargo clippy -j "$(nproc)" --workspace --all-targets -- -D warnings
           cargo test -j "$(nproc)" --workspace

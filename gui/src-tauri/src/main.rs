@@ -8,9 +8,10 @@ use std::sync::{Arc, Mutex, RwLock};
 
 use diskghost_core::{
     diff, disk_space, find_duplicates_cached, index_remote_using, index_scan, is_mount_point,
-    reclaim, remove_path, validate_globs, DiffReport, DirSize, DupGroup, FileStats, HashCache, Index,
-    Options, Progress, ReclaimAction, ReclaimReport, RemoveMode, RemoveReport, Role, ScanReport,
-    ScanSummary, ScanTree, Snapshot, CHECKPOINT_INTERVAL, FIND_DEFAULT_LIMIT, FIND_MAX_LIMIT,
+    reclaim, remove_path, validate_globs, DiffReport, DirSize, DupGroup, FileStats, HashCache,
+    Index, Options, Progress, ReclaimAction, ReclaimReport, RemoveMode, RemoveReport, Role,
+    ScanReport, ScanSummary, ScanTree, Snapshot, CHECKPOINT_INTERVAL, FIND_DEFAULT_LIMIT,
+    FIND_MAX_LIMIT,
 };
 use serde::{Deserialize, Serialize};
 use tauri::{Emitter, LogicalSize, Manager};
@@ -1234,13 +1235,12 @@ fn refuse_remote(path: &str) -> Result<(), String> {
 /// The agent to run on a remote host: the command-line `diskghost` shipped
 /// next to this app, else the one on the `PATH`. `None`: the host's own
 /// shell tools list the folder.
-fn agent_binary() -> Option<diskghost_core::remote::AgentBinary> {
-    let beside = std::env::current_exe()
-        .ok()
-        .and_then(|exe| exe.parent().map(|d| d.join("diskghost")));
-    let on_path = std::env::var_os("PATH")
+fn agent_binary_in(
+    beside: Option<PathBuf>,
+    path_dirs: Vec<PathBuf>,
+) -> Option<diskghost_core::remote::AgentBinary> {
+    let on_path = path_dirs
         .into_iter()
-        .flat_map(|p| std::env::split_paths(&p).collect::<Vec<_>>())
         // An empty or relative entry would pick a `diskghost` from the
         // current directory — never upload and run that.
         .filter(|d| d.is_absolute())
@@ -1250,6 +1250,17 @@ fn agent_binary() -> Option<diskghost_core::remote::AgentBinary> {
         .chain(on_path)
         .find(|p| p.is_file())
         .and_then(|p| diskghost_core::remote::AgentBinary::from_file(&p))
+}
+
+fn agent_binary() -> Option<diskghost_core::remote::AgentBinary> {
+    let beside = std::env::current_exe()
+        .ok()
+        .and_then(|exe| exe.parent().map(|d| d.join("diskghost")));
+    let path_dirs = std::env::var_os("PATH")
+        .into_iter()
+        .flat_map(|p| std::env::split_paths(&p).collect::<Vec<_>>())
+        .collect();
+    agent_binary_in(beside, path_dirs)
 }
 
 /// A folder `add_location` is allowed to index — an absolute local directory
@@ -1843,6 +1854,30 @@ mod tests {
         assert!(!is_remote_url("/home/u"));
         assert!(!is_remote_url("C:\\"));
         assert!(!is_remote_url("./ssh://x"));
+    }
+
+    #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+    #[test]
+    fn the_remote_agent_is_the_cli_sidecar_then_an_absolute_path_entry() {
+        // The GUI binary itself is never a candidate: the injected lookup
+        // names only a `diskghost` next to the app or in absolute PATH dirs.
+        let d = std::env::temp_dir().join(format!("diskghost-gui-agent-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&d);
+        std::fs::create_dir_all(&d).unwrap();
+        let sidecar = d.join("sidecar");
+        let pathdir = d.join("pathdir");
+        std::fs::create_dir_all(&pathdir).unwrap();
+        let on_path = pathdir.join("diskghost");
+        std::fs::write(&sidecar, b"cli-sidecar").unwrap();
+        std::fs::write(&on_path, b"cli-on-path").unwrap();
+
+        let got = agent_binary_in(Some(sidecar), vec![pathdir.clone()]).unwrap();
+        assert_eq!(got.bytes, b"cli-sidecar");
+        let got = agent_binary_in(None, vec![PathBuf::from("relative"), pathdir]).unwrap();
+        assert_eq!(got.bytes, b"cli-on-path");
+        assert!(agent_binary_in(None, vec![PathBuf::from("relative")]).is_none());
+        assert!(agent_binary_in(None, vec![d.join("empty")]).is_none());
+        let _ = std::fs::remove_dir_all(&d);
     }
 
     #[test]
