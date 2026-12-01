@@ -347,7 +347,7 @@
 
   // Duplicate groups by the set of folders their copies sit in, so "these
   // two folders share 300 identical files" is one line instead of 300.
-  function folderSets(groups) {
+  function folderSets(groups, reclaimable = (g) => g.wasted) {
     const sets = new Map();
     for (const g of groups) {
       const dirs = [...new Set(g.files.map((f) => parentPath(f) || f))].sort();
@@ -355,7 +355,7 @@
       const s = sets.get(key) || { key, dirs, groups: 0, files: 0, wasted: 0 };
       s.groups += 1;
       s.files += g.files.length;
-      s.wasted += g.wasted;
+      s.wasted += reclaimable(g);
       sets.set(key, s);
     }
     return [...sets.values()].sort((a, b) => b.wasted - a.wasted || a.key.localeCompare(b.key));
@@ -368,8 +368,16 @@
     const gone = new Set(done || []);
     return (groups || [])
       .map((g) => {
-        const files = g.files.filter((f) => !gone.has(f));
-        return { ...g, files, wasted: g.size * Math.max(0, files.length - 1) };
+        const files = [];
+        const reclaimable_by_file = [];
+        g.files.forEach((f, i) => {
+          if (!gone.has(f)) {
+            files.push(f);
+            reclaimable_by_file.push(g.reclaimable_by_file[i]);
+          }
+        });
+        const wasted = reclaimable_by_file.slice(1).reduce((sum, bytes) => sum + bytes, 0);
+        return { ...g, files, reclaimable_by_file, wasted };
       })
       .filter((g) => g.files.length > 1);
   }
@@ -395,8 +403,8 @@
     return out.filter((g) => g.items.length > 0);
   }
 
-  // A remembered remote scan root rendered like a drive row: the label
-  // is the host/serial so the row reads "nas" not a bare URL.
+  // A remote scan root rendered like a drive row. The first slash after
+  // the host separates it from the path; a second slash is part of the root.
   function remoteDrive(r) {
     const m = String(r.url).match(/^(ssh|adb):\/\/([^/]+)/);
     const scheme = m?.[1] || "ssh";
@@ -404,12 +412,28 @@
     return {
       path: r.url,
       label: r.label || host,
+      remoteRoot: m ? String(r.url).slice(m[0].length + 1) || "." : undefined,
       fs: scheme,
       kind: "network",
       media: "remote",
       total: 0,
       free: 0,
     };
+  }
+
+  // Indexed rows use the first scan root and rescan through the index.
+  function locationRemoteDrive(l) {
+    const root = (l.roots.length ? l.roots : [l.root])[0];
+    return { ...remoteDrive({ url: `${l.host}/${root}` }), indexed: true };
+  }
+
+  function indexedRemoteUrls(locations) {
+    const urls = new Set();
+    for (const l of locations) {
+      if (!/^(ssh|adb):\/\//.test(l.host)) continue;
+      for (const root of l.roots.length ? l.roots : [l.root]) urls.add(`${l.host}/${root}`);
+    }
+    return urls;
   }
 
   // The whole-disk device a mounted source belongs to, by kernel block-name
@@ -505,13 +529,11 @@
     };
   }
 
-  // The two lines a sidebar drive row shows, split so the part that tells
-  // mounts apart survives the 17 rem rail: `title` is the volume label when
-  // there is one (the mount's basename on POSIX, the host on a remote, a
-  // Windows volume name), else the basename; `sub` is the whole path. One
-  // truncated "/media/<user>/…" prefix used to be every row's name.
+  // Lead with the remote root or the local volume label/basename, so a
+  // shared host or mount path prefix doesn't hide what tells the rows apart.
   function driveLines(d) {
     const path = String(d.path || "");
+    if (d.remoteRoot) return { title: d.remoteRoot, sub: d.label };
     return { title: String(d.label || "") || baseName(path), sub: path };
   }
 
@@ -709,13 +731,20 @@
       const chosen = keep && keep.get ? keep.get(g.hash) : null;
       const pi = flags.indexOf(true);
       const kept = chosen && g.files.includes(chosen) ? chosen : g.files[pi >= 0 ? pi : 0];
-      const remove = g.files.filter((f, i) => f !== kept && (withProt || !flags[i]));
+      const remove = [];
+      let groupBytes = 0;
+      g.files.forEach((f, i) => {
+        if (f !== kept && (withProt || !flags[i])) {
+          remove.push(f);
+          groupBytes += g.reclaimable_by_file[i];
+        }
+      });
       if (!remove.length) continue;
       const touchesProt = remove.some(isProtectedPath);
       prot = prot || touchesProt;
       files += remove.length;
-      bytes += g.size * remove.length;
-      jobs.push({ keep: kept, remove, size: g.size, prot: touchesProt });
+      bytes += groupBytes;
+      jobs.push({ keep: kept, remove, size: g.size, prot: touchesProt, bytes: groupBytes });
     }
     return { jobs, files, bytes, groups: jobs.length, prot };
   }
@@ -724,7 +753,7 @@
     partialCauses, dupesOutcome, latestOnly, clampInt, reclaimPlan,
     human, humanDelta, unmeasured, sizeText, countText, fmtMs, baseName, fmtDate, crumbs, squarify, deltaTint, changesByPath,
     pct, EXCLUDE_PRESETS, DEFAULT_SETTINGS, mergeSettings, activeExcludes, categoryOf,
-    categorize, bucketLabel, jobsToStart, driveKey, driveMedia, groupDrives, remoteDrive, driveLines, mapItems, parentPath, isUnder, SETTINGS_VERSION,
+    categorize, bucketLabel, jobsToStart, driveKey, driveMedia, groupDrives, remoteDrive, locationRemoteDrive, indexedRemoteUrls, driveLines, mapItems, parentPath, isUnder, SETTINGS_VERSION,
     diskOf, deviceKey, volumeName, deviceTree,
     locationTarget, indexJobView,
     estimateScan, exceedsUsed, COMPRESS_FS,

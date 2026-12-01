@@ -176,6 +176,7 @@ enum Command {
         /// copies on every indexed volume count, offline ones too (never
         /// read, never suggested for action). Hashes still missing are
         /// computed once and stored. Report only: nothing is changed.
+        /// Space estimates use logical sizes.
         #[arg(long)]
         index: bool,
         /// Index database (default: as `diskghost index`).
@@ -938,6 +939,11 @@ fn run_index_dupes(
             return ExitCode::FAILURE;
         }
     };
+    if !report.groups.is_empty() {
+        report
+            .warnings
+            .push("Indexed savings use logical sizes.".into());
+    }
     // Paths into a file keep stdout short: millions of single files would
     // flood it.
     if let (Some(file), Some(singles)) = (singles_file, report.singles.as_mut()) {
@@ -987,7 +993,7 @@ fn print_index_dupes(r: &IndexDupesReport, singles_file: Option<&Path>) {
         let total: u64 = r.groups.iter().map(|g| g.reclaimable_bytes).sum();
         let now: u64 = r.groups.iter().map(|g| g.actionable_bytes).sum();
         println!(
-            "Found {} duplicate group(s) — {} reclaimable, {} of it on volumes online now:\n",
+            "Found {} duplicate group(s) — {} redundant logical data, {} on volumes online now:\n",
             r.groups.len(),
             human_size(total),
             human_size(now)
@@ -1004,7 +1010,7 @@ fn print_index_dupes(r: &IndexDupesReport, singles_file: Option<&Path>) {
                 format!(" {}", g.algo)
             };
             print!(
-                "  {} cop{} x {} ({} reclaimable) [{id}{algo}]",
+                "  {} cop{} x {} logical ({} redundant) [{id}{algo}]",
                 g.unique_copies,
                 if g.unique_copies == 1 { "y" } else { "ies" },
                 human_size(g.size),
@@ -1536,14 +1542,18 @@ fn print_dupes(groups: &[DupGroup]) {
     );
     for g in groups {
         println!(
-            "  {} x {} ({} wasted) [{}]",
+            "  {} x {} logical ({} reclaimable) [{}]",
             g.files.len(),
             human_size(g.size),
             human_size(g.wasted),
             &g.hash[..12]
         );
-        for f in &g.files {
-            println!("      {}", f.display());
+        for (f, &bytes) in g.files.iter().zip(&g.reclaimable_by_file) {
+            if bytes == g.size {
+                println!("      {}", f.display());
+            } else {
+                println!("      {} ({} reclaimable)", f.display(), human_size(bytes));
+            }
         }
         println!();
     }

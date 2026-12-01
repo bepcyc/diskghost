@@ -378,6 +378,354 @@ fn file_id(_file: &std::fs::File) -> Option<(u64, u64)> {
     None
 }
 
+/// Estimate the file data freed by removing this name. A surviving hard link
+/// retains the inode, including links outside the search root.
+pub(crate) fn reclaimable_size(path: &Path) -> u64 {
+    fn query(path: &Path) -> Option<u64> {
+        let meta = std::fs::symlink_metadata(path).ok()?;
+        if !meta.is_file() {
+            return None;
+        }
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::MetadataExt;
+            if meta.nlink() != 1 {
+                return Some(0);
+            }
+            let allocated = crate::on_disk_size(&meta, path);
+            if allocated == 0 {
+                return Some(0);
+            }
+            #[cfg(target_os = "linux")]
+            return Some(linux_exclusive(path, allocated).unwrap_or_else(|| {
+                if crate::is_cow_fs(path) {
+                    0
+                } else {
+                    allocated
+                }
+            }));
+            #[cfg(target_os = "macos")]
+            return Some(macos_private_size(path).unwrap_or(allocated).min(allocated));
+            #[cfg(not(any(target_os = "linux", target_os = "macos")))]
+            Some(allocated)
+        }
+        #[cfg(windows)]
+        {
+            let file = std::fs::File::open(path).ok()?;
+            let (allocated, links) = windows_allocation(&file)?;
+            if links != 1 {
+                return Some(0);
+            }
+            if windows_shared_or_unknown(&file) {
+                return Some(0);
+            }
+            if crate::windows_needs_compressed_size(&meta) {
+                crate::compressed_size(path)
+            } else {
+                Some(allocated)
+            }
+        }
+        #[cfg(not(any(unix, windows)))]
+        None
+    }
+
+    query(path).unwrap_or(0)
+}
+
+#[cfg(windows)]
+fn windows_allocation(file: &std::fs::File) -> Option<(u64, u32)> {
+    use std::ffi::c_void;
+    use std::os::windows::io::AsRawHandle;
+
+    #[repr(C)]
+    #[derive(Default)]
+    struct StandardInfo {
+        allocation: i64,
+        end_of_file: i64,
+        links: u32,
+        delete_pending: u8,
+        directory: u8,
+    }
+    #[link(name = "kernel32")]
+    extern "system" {
+        fn GetFileInformationByHandleEx(
+            file: *mut c_void,
+            class: i32,
+            output: *mut c_void,
+            size: u32,
+        ) -> i32;
+    }
+
+    const FILE_STANDARD_INFO: i32 = 1;
+    let mut info = StandardInfo::default();
+    // SAFETY: the live file handle and buffer match the requested info class.
+    let ok = unsafe {
+        GetFileInformationByHandleEx(
+            file.as_raw_handle(),
+            FILE_STANDARD_INFO,
+            (&mut info as *mut StandardInfo).cast(),
+            std::mem::size_of::<StandardInfo>() as u32,
+        )
+    };
+    if ok == 0 {
+        return None;
+    }
+    Some((u64::try_from(info.allocation).ok()?, info.links))
+}
+
+#[cfg(windows)]
+fn windows_shared_or_unknown(file: &std::fs::File) -> bool {
+    use std::ffi::c_void;
+    use std::os::windows::io::AsRawHandle;
+    use std::ptr::null_mut;
+
+    #[link(name = "kernel32")]
+    extern "system" {
+        fn GetVolumeInformationByHandleW(
+            file: *mut c_void,
+            volume_name: *mut u16,
+            volume_name_size: u32,
+            serial: *mut u32,
+            max_component: *mut u32,
+            flags: *mut u32,
+            fs_name: *mut u16,
+            fs_name_size: u32,
+        ) -> i32;
+        fn DeviceIoControl(
+            file: *mut c_void,
+            code: u32,
+            input: *const c_void,
+            input_size: u32,
+            output: *mut c_void,
+            output_size: u32,
+            returned: *mut u32,
+            overlapped: *mut c_void,
+        ) -> i32;
+        fn GetLastError() -> u32;
+    }
+
+    const FILE_SUPPORTS_BLOCK_REFCOUNTING: u32 = 0x0800_0000;
+    const FSCTL_GET_RETRIEVAL_POINTERS_AND_REFCOUNT: u32 = 0x0009_03D3;
+    const ERROR_HANDLE_EOF: u32 = 38;
+    const ERROR_MORE_DATA: u32 = 234;
+    #[repr(C)]
+    struct Extent {
+        next_vcn: i64,
+        lcn: i64,
+        references: u32,
+        reserved: u32,
+    }
+    #[repr(C)]
+    struct ExtentMap {
+        count: u32,
+        reserved: u32,
+        start_vcn: i64,
+        extents: [Extent; 64],
+    }
+
+    let handle = file.as_raw_handle();
+    let mut flags = 0;
+    // SAFETY: the handle is live and omitted outputs are optional.
+    let ok = unsafe {
+        GetVolumeInformationByHandleW(
+            handle,
+            null_mut(),
+            0,
+            null_mut(),
+            null_mut(),
+            &mut flags,
+            null_mut(),
+            0,
+        )
+    };
+    if ok == 0 {
+        return true;
+    }
+    if flags & FILE_SUPPORTS_BLOCK_REFCOUNTING == 0 {
+        return false;
+    }
+
+    let mut start = 0i64;
+    loop {
+        let mut map = std::mem::MaybeUninit::<ExtentMap>::zeroed();
+        let mut returned = 0;
+        // SAFETY: the buffers are valid for the specified sizes and this is
+        // a synchronous call, so neither pointer outlives the call.
+        let ok = unsafe {
+            DeviceIoControl(
+                handle,
+                FSCTL_GET_RETRIEVAL_POINTERS_AND_REFCOUNT,
+                (&start as *const i64).cast(),
+                8,
+                map.as_mut_ptr().cast(),
+                std::mem::size_of::<ExtentMap>() as u32,
+                &mut returned,
+                null_mut(),
+            )
+        };
+        // SAFETY: GetLastError has no preconditions and is read immediately.
+        let err = if ok == 0 {
+            unsafe { GetLastError() }
+        } else {
+            0
+        };
+        if err == ERROR_HANDLE_EOF {
+            return false;
+        }
+        if (err != 0 && err != ERROR_MORE_DATA) || returned < 16 {
+            return true;
+        }
+        // SAFETY: the whole buffer was zero-initialized and contains integers only.
+        let map = unsafe { map.assume_init() };
+        let Some(extents) = map.extents.get(..map.count as usize) else {
+            return true;
+        };
+        if returned < 16 + map.count * 24 {
+            return true;
+        }
+        // The compressed-size API gives only a total, so a partially shared
+        // file gets zero credit when its private allocation cannot be derived.
+        if extents.iter().any(|e| e.lcn >= 0 && e.references != 1) {
+            return true;
+        }
+        if err == 0 {
+            return false;
+        }
+        let Some(last) = extents.last().filter(|last| last.next_vcn > start) else {
+            return true;
+        };
+        start = last.next_vcn;
+    }
+}
+
+#[cfg(target_os = "linux")]
+fn linux_exclusive(path: &Path, allocated: u64) -> Option<u64> {
+    use std::os::fd::AsRawFd;
+
+    // Linux UAPI fiemap.h. The ioctl number encodes only the header size.
+    #[repr(C)]
+    struct Header {
+        start: u64,
+        length: u64,
+        flags: u32,
+        mapped: u32,
+        count: u32,
+        reserved: u32,
+    }
+    #[repr(C)]
+    #[derive(Clone, Copy, Default)]
+    struct Extent {
+        logical: u64,
+        physical: u64,
+        length: u64,
+        reserved64: [u64; 2],
+        flags: u32,
+        reserved: [u32; 3],
+    }
+    const BATCH: usize = 64;
+    const LAST: u32 = 0x1;
+    const SHARED: u32 = 0x2000;
+    const NON_PHYSICAL_LENGTH: u32 = 0x2 | 0x4 | 0x8 | 0x80 | 0x100 | 0x200 | 0x400;
+    #[repr(C)]
+    struct Map {
+        header: Header,
+        extents: [Extent; BATCH],
+    }
+
+    let file = std::fs::File::open(path).ok()?;
+    let mut map = Map {
+        header: Header {
+            start: 0,
+            length: u64::MAX,
+            flags: 0,
+            mapped: 0,
+            count: BATCH as u32,
+            reserved: 0,
+        },
+        extents: [Extent::default(); BATCH],
+    };
+    let mut shared = 0u64;
+    let mut exclusive = 0u64;
+    let mut non_physical_length = false;
+    loop {
+        // SAFETY: Map matches the UAPI layout and contains count writable extents.
+        let rc = unsafe {
+            libc::ioctl(
+                file.as_raw_fd(),
+                libc::_IOWR::<Header>(u32::from(b'f'), 11),
+                &mut map as *mut Map,
+            )
+        };
+        if rc != 0 {
+            return None;
+        }
+        let extents = map.extents.get(..map.header.mapped as usize)?;
+        for extent in extents {
+            non_physical_length |= extent.flags & NON_PHYSICAL_LENGTH != 0;
+            if extent.flags & SHARED != 0 {
+                shared = shared.saturating_add(extent.length);
+            } else {
+                exclusive = exclusive.saturating_add(extent.length);
+            }
+        }
+        let Some(last) = extents.last() else {
+            break;
+        };
+        if last.flags & LAST != 0 {
+            break;
+        }
+        let next = last.logical.checked_add(last.length)?;
+        if next <= map.header.start {
+            return None;
+        }
+        map.header.start = next;
+        map.header.length = u64::MAX - next;
+        map.header.mapped = 0;
+    }
+    // FIEMAP lengths describe logical ranges. For encoded/shared mappings,
+    // mixing those lengths with st_blocks cannot establish private bytes.
+    Some(match (shared, non_physical_length) {
+        (0, _) => allocated,
+        (_, true) => 0,
+        (_, false) => allocated.saturating_sub(shared).min(exclusive),
+    })
+}
+
+#[cfg(target_os = "macos")]
+fn macos_private_size(path: &Path) -> Option<u64> {
+    use std::os::fd::AsRawFd;
+
+    let file = std::fs::File::open(path).ok()?;
+    let mut attrs = libc::attrlist {
+        bitmapcount: libc::ATTR_BIT_MAP_COUNT,
+        reserved: 0,
+        commonattr: libc::ATTR_CMN_RETURNED_ATTRS,
+        volattr: 0,
+        dirattr: 0,
+        fileattr: 0,
+        forkattr: libc::ATTR_CMNEXT_PRIVATESIZE,
+    };
+    // Length (4 bytes), returned attribute bitmap (5 x 4), private size (8).
+    let mut data = [0u32; 8];
+    // SAFETY: attrs is initialized and data has room for the requested fields.
+    let rc = unsafe {
+        libc::fgetattrlist(
+            file.as_raw_fd(),
+            (&mut attrs as *mut libc::attrlist).cast(),
+            data.as_mut_ptr().cast(),
+            std::mem::size_of_val(&data),
+            libc::FSOPT_ATTR_CMN_EXTENDED,
+        )
+    };
+    if rc != 0 || data[0] != 32 || data[5] & libc::ATTR_CMNEXT_PRIVATESIZE == 0 {
+        return None;
+    }
+    let mut size = [0u8; 8];
+    size[..4].copy_from_slice(&data[6].to_ne_bytes());
+    size[4..].copy_from_slice(&data[7].to_ne_bytes());
+    u64::try_from(i64::from_ne_bytes(size)).ok()
+}
+
 /// Open the file once: identity plus the hash of both ends (the whole file
 /// when it is small enough).
 fn sample(c: &Cand) -> Option<Known> {
@@ -728,11 +1076,18 @@ fn find_inner(
         .filter(|(_, files)| files.len() > 1)
         .map(|((size, full), mut files)| {
             files.sort(); // stable order so "keep the first" is deterministic
+            let reclaimable_by_file: Vec<u64> =
+                files.iter().map(|path| reclaimable_size(path)).collect();
+            let wasted = reclaimable_by_file[1..]
+                .iter()
+                .copied()
+                .fold(0, u64::saturating_add);
             DupGroup {
                 hash: blake3::Hash::from(full).to_hex().to_string(),
                 size,
-                wasted: size.saturating_mul(files.len() as u64 - 1),
+                wasted,
                 files,
+                reclaimable_by_file,
             }
         })
         .collect();
@@ -774,8 +1129,100 @@ mod tests {
         let g = find(&d, 1, &Options::default(), &Progress::default(), &cache);
         assert_eq!(g.len(), 1);
         assert_eq!(g[0].files, vec![d.join("a.bin"), d.join("b.bin")]);
-        assert_eq!(g[0].wasted, 200_000);
+        assert_eq!(g[0].size, 200_000);
         assert_eq!(cache.len(), 3);
+        std::fs::remove_dir_all(&d).ok();
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn sparse_duplicates_use_allocated_bytes_even_after_rename() {
+        use std::os::unix::fs::MetadataExt;
+
+        const LOGICAL: u64 = 512 * 1024;
+        let d = tmpdir("sparse");
+        let a = d.join("fixture-a.bin");
+        let mut b = d.join("fixture-b.data");
+        let search = |cache| find(&d, 1, &Options::default(), &Progress::default(), cache);
+        for path in [&a, &b] {
+            std::fs::File::create(path)
+                .unwrap()
+                .set_len(LOGICAL)
+                .unwrap();
+            assert_eq!(std::fs::metadata(path).unwrap().blocks(), 0);
+        }
+        let zero_cache = HashCache::new();
+        let zero = search(&zero_cache);
+        assert_eq!(zero.len(), 1);
+        assert_eq!(zero[0].size, LOGICAL);
+        assert_eq!(zero[0].wasted, 0);
+        assert_eq!(zero[0].reclaimable_by_file, [0, 0]);
+
+        for path in [&a, &b] {
+            let mut file = std::fs::OpenOptions::new().write(true).open(path).unwrap();
+            file.seek(SeekFrom::Start(LOGICAL / 2)).unwrap();
+            file.write_all(b"allocated middle").unwrap();
+            file.sync_all().unwrap();
+        }
+        let allocated = |path| std::fs::metadata(path).unwrap().blocks() * 512;
+        let expected = allocated(&b);
+        assert!(expected > 0 && expected < LOGICAL);
+        let cache = HashCache::new();
+        let partial = search(&cache);
+        assert_eq!(partial.len(), 1);
+        assert_eq!(partial[0].size, LOGICAL);
+        assert_eq!(partial[0].reclaimable_by_file, [allocated(&a), expected]);
+        assert_eq!(partial[0].wasted, expected);
+
+        let renamed = d.join("fixture-renamed");
+        std::fs::rename(&b, &renamed).unwrap();
+        b = renamed;
+        let again = search(&cache);
+        assert_eq!(again.len(), 1);
+        assert_eq!(again[0].files, [&a, &b].map(|path| path.to_path_buf()));
+        assert_eq!(again[0].hash, partial[0].hash);
+        assert_eq!(again[0].wasted, expected);
+        let report = crate::reclaim(&a, &[b], LOGICAL, crate::ReclaimAction::Delete, true);
+        assert_eq!(report.reclaimed, expected);
+        std::fs::remove_dir_all(&d).ok();
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn duplicate_name_with_a_surviving_hard_link_frees_nothing() {
+        let d = tmpdir("linked-copy");
+        let a = d.join("fixture-a.bin");
+        let b = d.join("fixture-b.data");
+        write(&a, &[17; 65_536]);
+        write(&b, &[17; 65_536]);
+        std::fs::hard_link(&b, d.join("fixture-c")).unwrap();
+        let groups = crate::find_duplicates(&d, 1);
+        assert_eq!(groups.len(), 1);
+        assert_eq!(groups[0].files.len(), 2);
+        assert_eq!(groups[0].wasted, 0);
+        std::fs::remove_dir_all(&d).ok();
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn reflinked_duplicates_do_not_count_shared_blocks() {
+        use std::os::fd::AsRawFd;
+
+        let d = tmpdir("reflink");
+        let a = d.join("fixture-a.bin");
+        let b = d.join("fixture-b.data");
+        write(&a, &[17; 65_536]);
+        let source = std::fs::File::open(a).unwrap();
+        let dest = std::fs::File::create(b).unwrap();
+        // SAFETY: the two live descriptors are open for the required access.
+        let rc = unsafe { libc::ioctl(dest.as_raw_fd(), libc::FICLONE, source.as_raw_fd()) };
+        if rc == 0 {
+            let groups = crate::find_duplicates(&d, 1);
+            assert_eq!(groups.len(), 1);
+            assert_eq!(groups[0].size, 65_536);
+            assert_eq!(groups[0].reclaimable_by_file, [0, 0]);
+            assert_eq!(groups[0].wasted, 0);
+        }
         std::fs::remove_dir_all(&d).ok();
     }
 

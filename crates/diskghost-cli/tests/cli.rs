@@ -300,13 +300,41 @@ fn dupes_json_reclaim_reports_in_json() {
     let r = &v["reclaim"];
     assert_eq!(r["dry_run"], true);
     assert_eq!(r["removed"], 2);
-    assert_eq!(r["reclaimed"], 100_000);
+    let bytes = groups[0]["reclaimable_by_file"].as_array().unwrap();
+    assert_eq!(bytes.len(), 3);
+    let expected = bytes[1..].iter().map(|b| b.as_u64().unwrap()).sum::<u64>();
+    assert_eq!(r["reclaimed"], expected);
+    assert_eq!(groups[0]["wasted"], expected);
     assert!(r["errors"].as_array().unwrap().is_empty());
     // A dry run changes nothing.
     for name in ["a.bin", "b.bin", "c.bin", "unique.bin"] {
         assert!(data.join(name).is_file(), "{name} should still exist");
     }
 
+    std::fs::remove_dir_all(&d).ok();
+}
+
+#[cfg(unix)]
+#[test]
+fn dupes_text_labels_sparse_logical_and_reclaimable_sizes() {
+    let d = scratch("sparse-dupes");
+    for name in ["fixture-a.bin", "fixture-b"] {
+        std::fs::File::create(d.join(name))
+            .unwrap()
+            .set_len(512 * 1024)
+            .unwrap();
+    }
+
+    let out = Command::new(bin())
+        .args(["dupes", d.to_str().unwrap(), "--min-mb", "0"])
+        .output()
+        .expect("run diskghost");
+    let value = String::from_utf8_lossy(&out.stdout);
+    assert!(out.status.success(), "{out:?}");
+    assert!(
+        value.contains("2 x 512.0 KB logical (0 B reclaimable)"),
+        "{value}"
+    );
     std::fs::remove_dir_all(&d).ok();
 }
 

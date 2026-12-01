@@ -395,8 +395,7 @@ async function loadDrives() {
     status(`${t("drivesFailed")} ${errText(e)}`, true);
   }
   const indexed = locations.filter((l) => /^(ssh|adb):\/\//.test(l.host)).map(locationRemoteDrive);
-  const known = new Set(indexed.map((d) => d.path));
-  drives = [...local, ...indexed, ...settings.remotes.map(remoteDrive).filter((d) => !known.has(d.path))];
+  drives = [...local, ...indexed, ...settings.remotes.map(remoteDrive)];
   renderDrives();
   if (!active()) renderMain();
 }
@@ -419,13 +418,11 @@ function driveTip(d) {
 
 function driveRow(d) {
   const used = d.total - d.free;
-  // Two lines, basename-first: the old single label held the whole mount
-  // path, so every "/media/<user>/…" drive truncated to the same prefix.
   const name = driveLines(d);
   const b = el("button", { type: "button", class: "drive", onclick: () => enqueue(d.indexed ? "index" : "scan", d.path), "aria-label": `${t("scan")} ${driveName(d)}` },
     icon(driveIcon(d)),
     el("span", { class: "drive-id" },
-      el("span", { class: "drive-name", text: name.title }),
+      el("span", { class: d.remoteRoot ? "drive-name remote-root" : "drive-name", text: name.title }),
       el("span", { class: "drive-path", text: name.sub })),
     el("span", { class: "drive-free num", text: d.total ? `${human(d.free)} ${t("free")}` : d.fs }),
     bar(used / d.total, used / d.total > 0.9 ? "is-hot" : ""));
@@ -566,26 +563,9 @@ function renderDrives() {
 // its URL, so the host can be re-scanned from the sidebar.
 function rememberRemote(root) {
   const m = root.match(/^(ssh|adb):\/\/([^/]+)/);
-  if (!m || settings.remotes.some((r) => r.url === root)) return;
+  if (!m || indexedRemoteUrls(locations).has(root) || settings.remotes.some((r) => r.url === root)) return;
   settings.remotes.push({ url: root, label: m[2] });
   saveSettings();
-}
-
-// An indexed remote location as a drive row. Unlike a merely remembered
-// ad-hoc scan, clicking it goes through the persistent index again.
-function locationRemoteDrive(l) {
-  const m = l.host.match(/^(ssh|adb):\/\/([^/]+)/);
-  const root = (l.roots.length ? l.roots : [l.root])[0];
-  return {
-    path: `${l.host}/${root}`,
-    label: m?.[2] || l.host,
-    fs: m?.[1] || "remote",
-    kind: "network",
-    media: "remote",
-    total: 0,
-    free: 0,
-    indexed: true,
-  };
 }
 
 // ---------------------- locations (the persistent index) ----------------------
@@ -596,6 +576,13 @@ let locations = [];
 async function loadLocations() {
   try {
     locations = await invoke("list_locations");
+    // Retire ad-hoc shortcuts once the shared index owns their URLs.
+    const known = indexedRemoteUrls(locations);
+    const shortcuts = settings.remotes.filter((r) => !known.has(r.url));
+    if (shortcuts.length !== settings.remotes.length) {
+      settings.remotes = shortcuts;
+      saveSettings();
+    }
   } catch (e) {
     status(`${t("locFailed")} ${errText(e)}`, true);
   }
@@ -650,17 +637,6 @@ async function forgetLocations(locs, question) {
   if (!(await ask(question, [{ text: locs.map((l) => l.roots[0] || l.root).join(", "), cls: "path" }, { text: t("locForgetNote")(num(entries)) }], locs.length > 1 ? t("locForgetAll") : t("locForget"), true))) return;
   for (const l of locs) {
     try { await invoke("forget_location", { uuid: l.uuid }); } catch (e) { status(`${t("locForgetFailed")} ${errText(e)}`, true); break; }
-  }
-  const gone = new Set();
-  for (const l of locs) {
-    if (!/^(ssh|adb):\/\//.test(l.host)) continue;
-    for (const r of l.roots.length ? l.roots : [l.root]) gone.add(`${l.host}/${r}`);
-  }
-  const before = settings.remotes.length;
-  settings.remotes = settings.remotes.filter((r) => !gone.has(r.url));
-  if (settings.remotes.length !== before) {
-    saveSettings();
-    loadDrives();
   }
   await loadLocations();
   if (findState.pattern) runFind(findState.pattern, 0); // its hits may be gone
@@ -2137,7 +2113,7 @@ function dupesView(j) {
   const showProt = el("input", { type: "checkbox", id: "dup-prot", "data-fk": "dup-prot", onchange: (e) => { j.dupShowProt = e.target.checked; renderMain(); } });
   showProt.checked = Boolean(j.dupShowProt);
   const cats = [...new Set(groups.map((g) => g.cat))];
-  const sort = selectInput(j.dupSort || "wasted", [["wasted", t("sortWasted")], ["size", t("sortSize")], ["count", t("sortCount")]],
+  const sort = selectInput(j.dupSort || "wasted", [["wasted", t("reclaimable")], ["size", t("sortSize")], ["count", t("sortCount")]],
     (val) => { j.dupSort = val; fill(); }, { "data-fk": "dup-sort", id: "dup-sort" });
   const tab = j.dupTab || "groups";
   wrap.append(el("div", { class: "toolbar" },
@@ -2171,6 +2147,13 @@ function dupesView(j) {
   function fill() {
     const shown = computeShown(j);
     const plan = reclaimPlan(shown, j.keep, j.dupShowProt);
+    const bytesByKeeper = new Map(plan.jobs.map((job) => [job.keep, job.bytes]));
+    const reclaimable = (g) => bytesByKeeper.get(keptPath(j, g)) ?? 0;
+    shown.sort((a, b) => {
+      if (j.dupSort === "size") return b.size - a.size;
+      if (j.dupSort === "count") return b.files.length - a.files.length;
+      return reclaimable(b) - reclaimable(a);
+    });
     const hidden = Math.max(0, shown.length - DUP_RENDER_CAP);
     barText.textContent = plan.groups
       ? `${tf("reclaimSummary", { n: num(plan.files), g: num(plan.groups), b: human(plan.bytes) })}${hidden && tab === "groups" ? ` · ${tf("reclaimIncludesHidden", { n: num(hidden) })}` : ""}`
@@ -2181,7 +2164,7 @@ function dupesView(j) {
     go.textContent = `${t("reclaimShown")} · ${human(plan.bytes)}`;
     const frag = document.createDocumentFragment();
     if (tab === "sets") {
-      const sets = folderSets(shown);
+      const sets = folderSets(shown, reclaimable);
       const table = el("table", { class: "table" },
         el("thead", {}, el("tr", {}, el("th", { text: t("colFolders") }), el("th", { class: "num", text: t("groups") }),
           el("th", { class: "num", text: t("colFiles") }), el("th", { class: "num", text: t("reclaimable") }))),
@@ -2201,11 +2184,11 @@ function dupesView(j) {
         const box = el("fieldset", { class: "dup" },
           el("legend", { class: "dup-head" },
             el("span", { class: "dup-count num", text: `${g.files.length}×` }),
-            el("span", { class: "num", text: human(g.size) }),
+            el("span", { class: "num", text: tf("dupLogicalSize", { b: human(g.size) }) }),
             el("span", { class: "muted", text: t(`cat_${g.cat}`) }),
             g.anyProt ? el("span", { class: "tag is-warn", title: t("protWhy") }, icon("lock"), t("protBadge")) : null,
             el("span", { class: "tag", title: `BLAKE3 ${g.hash}` }, icon("check"), t("identical")),
-            el("span", { class: "dup-waste num", text: `${human(g.wasted)} ${t("reclaimable")}` })));
+            el("span", { class: "dup-waste num", text: `${human(reclaimable(g))} ${t("reclaimable")}` })));
         g.files.forEach((f, i) => {
           const radio = el("input", { type: "radio", name: `keep-${g.hash}`, "aria-label": `${t("keep")} ${f}`, onchange: () => { j.keep.set(g.hash, f); fill(); } });
           if (f === kept) radio.checked = true;
@@ -2227,10 +2210,7 @@ function dupesView(j) {
 
 function computeShown(j) {
   const filter = (j.dupFilter || "").toLowerCase();
-  const sort = j.dupSort || "wasted";
-  const groups = baseGroups(j).filter((g) => !filter || g.files.some((f) => f.toLowerCase().includes(filter)));
-  groups.sort((a, b) => (sort === "size" ? b.size - a.size : sort === "count" ? b.files.length - a.files.length : b.wasted - a.wasted));
-  return groups;
+  return baseGroups(j).filter((g) => !filter || g.files.some((f) => f.toLowerCase().includes(filter)));
 }
 
 // The copy kept by default: a program's own file if the group has one (so
@@ -2265,6 +2245,15 @@ async function reclaimShown(j, dryRun) {
       (rep.errors.length ? ` — ${num(rep.errors.length)} ${t("errors")}: ${rep.errors[0]}` : ""), rep.errors.length > 0);
     if (!rep.dry_run) {
       // Drop exactly the copies that were dealt with; stay in this view.
+      if (action === "hardlink") {
+        const done = new Set(rep.done);
+        const linkedKeepers = new Set(plan.jobs.filter((job) => job.remove.some((path) => done.has(path))).map((job) => job.keep));
+        for (const g of j.groups) {
+          g.files.forEach((path, i) => {
+            if (linkedKeepers.has(path)) g.reclaimable_by_file[i] = 0;
+          });
+        }
+      }
       j.groups = dropReclaimed(j.groups, rep.done);
       for (const [hash, kept] of j.keep) if (!j.groups.some((g) => g.hash === hash && g.files.includes(kept))) j.keep.delete(hash);
       j.tagged = false;

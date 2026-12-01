@@ -718,6 +718,50 @@ mod tests {
     }
 
     #[test]
+    fn online_unstable_copy_uses_zero_inode_in_plan_expectation() {
+        let e = copies_on("plan-unstable-expect", &["A", "B"]);
+        set_role(&e, "A", Role::Scratch);
+        let mut groups = e
+            .with_probe(|pr| compute_groups(&e.idx, 1, &Progress::default(), pr))
+            .unwrap();
+        let loc = groups
+            .locs
+            .iter()
+            .position(|l| l.uuid == Estate::uuid("A"))
+            .unwrap();
+        assert!(groups.locs[loc].ino_stable && groups.locs[loc].available);
+        let row = groups.rows.iter().find(|r| r.loc == loc).unwrap();
+        assert_eq!(row.path, "f.bin");
+        assert_ne!(row.ino, 0, "the stable scan recorded a real inode");
+
+        // Keep the legacy row in the planner input. A second local refresh
+        // would zero its inode before the planner could exercise this case.
+        let location = &mut groups.locs[loc];
+        location.ino_stable = e
+            .idx
+            .conn
+            .query_row(
+                "UPDATE locations SET ino_stable = 0 WHERE id = ?1 RETURNING ino_stable",
+                [location.id],
+                |r| r.get(0),
+            )
+            .unwrap();
+        assert!(!location.ino_stable);
+
+        let roles: Vec<Role> = groups.locs.iter().map(|l| l.role).collect();
+        assert_eq!(groups.drafts.len(), 1);
+        let g = plan_group(
+            &groups,
+            &roles,
+            &policy(1, Distinct::None),
+            &groups.drafts[0],
+        )
+        .unwrap();
+        assert_eq!(acted(&g), vec![e.loc("A").join("f.bin")]);
+        assert_eq!(g.actions[0].expect.ino, 0);
+    }
+
+    #[test]
     fn offline_copies_count_but_are_never_acted_on() {
         let e = copies_on("plan-offline", &["A", "B", "C"]);
         set_role(&e, "C", Role::Scratch);

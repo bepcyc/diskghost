@@ -1162,6 +1162,17 @@ pub fn hash_remote(
     caps: &Capabilities,
     paths: &[String],
 ) -> io::Result<Vec<Option<Vec<u8>>>> {
+    hash_remote_with(x, caps, paths, |_| {})
+}
+
+/// Report the processed prefix of the original path list after each batch.
+/// Shell-unsafe paths within that prefix are settled as unreadable.
+fn hash_remote_with(
+    x: &dyn RemoteExec,
+    caps: &Capabilities,
+    paths: &[String],
+    mut batch_done: impl FnMut(usize),
+) -> io::Result<Vec<Option<Vec<u8>>>> {
     let tool = caps.hash.tool();
     // Only shell-safe paths are sent; the rest stay `None` (unreadable).
     let send: Vec<usize> = (0..paths.len())
@@ -1174,13 +1185,14 @@ pub fn hash_remote(
         argv.extend(&sent[range.clone()]);
         let res = run(x, &argv)?;
         let recs = records(&res.stdout);
-        if recs.len() != range.len() {
-            // Misaligned output: trust none of it.
-            continue;
+        let end = send[range.end - 1] + 1;
+        // Misaligned output: trust none of it.
+        if recs.len() == range.len() {
+            for (r, &i) in recs.iter().zip(&send[range]) {
+                out[i] = parse_digest(r, caps.hash);
+            }
         }
-        for (r, &i) in recs.iter().zip(&send[range]) {
-            out[i] = parse_digest(r, caps.hash);
-        }
+        batch_done(end);
     }
     Ok(out)
 }
@@ -1958,10 +1970,15 @@ impl Opened<'_> {
     }
 
     /// Digest of each of `abs` (absolute paths), made on the host.
-    pub(crate) fn hash(&self, abs: &[String]) -> io::Result<Vec<Option<Vec<u8>>>> {
+    /// Only the shell tier reports completed batches.
+    pub(crate) fn hash(
+        &self,
+        abs: &[String],
+        batch_done: impl FnMut(usize),
+    ) -> io::Result<Vec<Option<Vec<u8>>>> {
         match &self.tier {
             Tier::Agent(a) => a.hash(abs),
-            Tier::Shell(c) => hash_remote(self.x, c, abs),
+            Tier::Shell(c) => hash_remote_with(self.x, c, abs, batch_done),
         }
     }
 }

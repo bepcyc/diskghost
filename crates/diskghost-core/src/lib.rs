@@ -326,14 +326,16 @@ pub struct ScanReport {
     pub boundary_cuts: u64,
 }
 
-/// A group of byte-identical files (hard links to the same physical file are
-/// collapsed, so `wasted` reflects space that is actually reclaimable).
+/// A group of byte-identical files, with hard-link aliases collapsed.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
 pub struct DupGroup {
     pub hash: String,
+    /// Logical content length of each copy.
     pub size: u64,
     pub files: Vec<PathBuf>,
-    /// Bytes reclaimable if all but one copy is removed.
+    /// Exclusive allocated bytes estimated for each matching entry in `files`.
+    pub reclaimable_by_file: Vec<u64>,
+    /// Estimated bytes reclaimable when keeping the first file.
     pub wasted: u64,
 }
 
@@ -433,6 +435,17 @@ pub(crate) fn is_excluded(glob: &globset::GlobSet, root: &Path, path: &Path) -> 
 #[cfg(windows)]
 pub(crate) fn on_disk_size(meta: &std::fs::Metadata, path: &Path) -> u64 {
     use std::os::windows::fs::MetadataExt;
+    if windows_needs_compressed_size(meta) {
+        if let Some(actual) = compressed_size(path) {
+            return actual;
+        }
+    }
+    meta.file_size()
+}
+
+#[cfg(windows)]
+pub(crate) fn windows_needs_compressed_size(meta: &std::fs::Metadata) -> bool {
+    use std::os::windows::fs::MetadataExt;
     // Only these attributes can make on-disk size diverge from the logical
     // length. For the overwhelmingly common normal file we skip the extra
     // syscall and use the length we already have, keeping the scan hot path
@@ -446,12 +459,7 @@ pub(crate) fn on_disk_size(meta: &std::fs::Metadata, path: &Path) -> u64 {
     const WEIRD: u32 =
         SPARSE | REPARSE_POINT | COMPRESSED | OFFLINE | RECALL_ON_OPEN | RECALL_ON_DATA_ACCESS;
 
-    if meta.file_attributes() & WEIRD != 0 {
-        if let Some(actual) = compressed_size(path) {
-            return actual;
-        }
-    }
-    meta.file_size()
+    meta.file_attributes() & WEIRD != 0
 }
 
 /// Actual allocated size via `GetCompressedFileSizeW`. Returns `None` on error
@@ -606,13 +614,13 @@ pub fn find_duplicates_cached(
     dupes::find(root, min_size, opts, progress, cache)
 }
 
-/// Reclaim the space of redundant duplicate copies: keep `keep`, act on every
-/// path in `remove` (each assumed to be `size` bytes). When `dry_run` is true no
-/// filesystem changes are made — the report shows what *would* happen.
+/// Reclaim the space of redundant duplicate copies. Recheck each target's
+/// allocation before acting. The logical size argument is retained for API
+/// compatibility. A dry run estimates savings without changing any files.
 pub fn reclaim(
     keep: &Path,
     remove: &[PathBuf],
-    size: u64,
+    _size: u64,
     action: ReclaimAction,
     dry_run: bool,
 ) -> ReclaimReport {
@@ -624,9 +632,10 @@ pub fn reclaim(
         if p == keep {
             continue;
         }
+        let bytes = dupes::reclaimable_size(p);
         if dry_run {
             removed += 1;
-            reclaimed = reclaimed.saturating_add(size);
+            reclaimed = reclaimed.saturating_add(bytes);
             continue;
         }
         let result: Result<(), String> = match action {
@@ -650,7 +659,7 @@ pub fn reclaim(
         match result {
             Ok(()) => {
                 removed += 1;
-                reclaimed = reclaimed.saturating_add(size);
+                reclaimed = reclaimed.saturating_add(bytes);
             }
             Err(e) => errors.push(format!("{}: {e}", p.display())),
         }
@@ -889,14 +898,18 @@ mod tests {
     #[test]
     fn duplicates_detected() {
         let d = tmpdir("dupes");
-        write(
-            &d.join("x/dup1.bin"),
-            b"hello world duplicate content that is long enough",
-        );
-        write(
-            &d.join("y/dup2.bin"),
-            b"hello world duplicate content that is long enough",
-        );
+        // Incompressible and block-aligned to exercise logical == allocated.
+        let mut seed = 0x1234_5678u32;
+        let dense: Vec<u8> = (0..65_536)
+            .map(|_| {
+                seed ^= seed << 13;
+                seed ^= seed >> 17;
+                seed ^= seed << 5;
+                seed as u8
+            })
+            .collect();
+        write(&d.join("x/dup1.bin"), &dense);
+        write(&d.join("y/dup2.bin"), &dense);
         write(
             &d.join("z/unique.bin"),
             b"something else entirely here, also long enough!!",
@@ -904,6 +917,7 @@ mod tests {
         let groups = find_duplicates(&d, 1);
         assert_eq!(groups.len(), 1);
         assert_eq!(groups[0].files.len(), 2);
+        assert_eq!(groups[0].size, dense.len() as u64);
         assert_eq!(groups[0].wasted, groups[0].size);
         std::fs::remove_dir_all(&d).ok();
     }
@@ -972,18 +986,22 @@ mod tests {
         write(&dup2, body);
         let size = body.len() as u64;
         let remove = vec![dup1.clone(), dup2.clone()];
+        let expected = remove
+            .iter()
+            .map(|p| dupes::reclaimable_size(p))
+            .sum::<u64>();
 
         // Dry run: nothing deleted, but reported.
         let dry = reclaim(&keep, &remove, size, ReclaimAction::Delete, true);
         assert_eq!(dry.removed, 2);
-        assert_eq!(dry.reclaimed, 2 * size);
+        assert_eq!(dry.reclaimed, expected);
         assert!(dry.errors.is_empty());
         assert!(dup1.exists() && dup2.exists() && keep.exists());
 
         // Real delete: dups gone, keep stays.
         let done = reclaim(&keep, &remove, size, ReclaimAction::Delete, false);
         assert_eq!(done.removed, 2);
-        assert_eq!(done.reclaimed, 2 * size);
+        assert_eq!(done.reclaimed, expected);
         assert!(done.errors.is_empty());
         assert!(!dup1.exists() && !dup2.exists() && keep.exists());
         std::fs::remove_dir_all(&d).ok();

@@ -8,6 +8,29 @@ change set as the code they describe.
 
 ### Fixed
 
+- Live duplicate searches group by logical length and content hash and
+  estimate reclaimable space from per-file allocation. The CLI and GUI label
+  logical size separately, and reclaim reports recheck the selected files.
+  Live JSON adds `reclaimable_by_file`, in the same order as `files`.
+- Surviving hard links and known shared extents reduce estimated savings.
+  Private space can be omitted when a filesystem reports sharing without
+  its physical length. Filesystems that hide sharing can overstate savings.
+  Space retained by trash is available after it is emptied.
+- `dupes --index` still reports redundant logical data. Its existing JSON byte
+  fields use logical sizes. No index schema or migration changes.
+- Remote shell scans publish cumulative progress after every completed hash
+  batch: `job_status` now shows files and bytes advancing during the hash
+  phase instead of sitting at zero until the phase ends.
+- GUI NETWORK rows are titled by their full scan root, so several indexed
+  locations on one remote host are visibly distinct and each row still
+  rescans its own location.
+- Local indexing rejects session-bound GVfs roots (`/run/user/<uid>/gvfs`)
+  instead of indexing a mount view that disappears with the login session;
+  legacy rows of that kind stay offline and can be forgotten.
+- GUI rows for indexed locations rescan through the persistent index, and
+  saved ad-hoc remote shortcuts are retired once the same URL is indexed,
+  so a forgotten remote no longer resurrects after restart.
+
 - Targeted scans on exFAT/FAT locations no longer start by running a
   location-wide legacy inode normalization. That unindexed `UPDATE` could
   still inspect every row of a large location before a five-file scan.
@@ -37,8 +60,13 @@ change set as the code they describe.
 - New report and plan coverage proves stored hashes survive legacy-inode
   normalization and equal stale inode numbers on offline inode-unstable
   volumes do not merge distinct files into one physical copy.
-- Workspace tests: 341 passed, 0 failed, 2 ignored; GUI JS tests: 51 passed;
-  clippy `-D warnings` and `cargo fmt --check` passed with no warnings.
+- Workspace tests: 406 passed, 0 failed, 2 ignored; GUI JS tests: 53 passed,
+  0 failed; clippy `-D warnings` and `cargo fmt --check` clean.
+- Sparse-reclaim regression coverage uses neutral fixture names, renames a
+  sparse duplicate to an extension-less name, and covers hard-link survivors
+  and Linux reflinks; a fake shell transport samples hash progress per batch.
+- Independent static reviews of the sparse accounting, hash progress,
+  network-row labels, and GUI index integration passed on this change set.
 
 ## [0.15.12] - 2026-12-01
 

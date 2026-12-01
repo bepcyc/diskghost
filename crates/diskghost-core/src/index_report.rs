@@ -1401,6 +1401,21 @@ mod tests {
             )
             .unwrap();
         assert_ne!(legacy, 0, "fixture starts as a legacy nonzero-inode row");
+        let live = stat_of(&std::fs::metadata(e.loc("A").join("dup.bin")).unwrap());
+        assert_eq!(legacy, to_sql(live.ino));
+        // Simulate inode churn without changing the file's contents or timestamps.
+        let stale: i64 = if legacy == 1 { 2 } else { 1 };
+        let updated = e
+            .idx
+            .conn
+            .execute(
+                "UPDATE files SET ino = ?1 \
+                 WHERE location_id = (SELECT id FROM locations WHERE uuid = 'vol-A') \
+                 AND path = 'dup.bin'",
+                [stale],
+            )
+            .unwrap();
+        assert_eq!(updated, 1);
         e.idx
             .conn
             .execute(

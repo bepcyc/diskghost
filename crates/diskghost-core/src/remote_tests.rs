@@ -615,6 +615,79 @@ fn index_add_ssh_records_a_remote_location_and_hashes_collisions_there() {
 }
 
 #[test]
+fn adb_scan_reports_progress_between_shell_hash_batches() {
+    struct ObservedHost<'a> {
+        host: &'a FakeHost,
+        progress: &'a Progress,
+        before_batch: std::sync::Mutex<Vec<(u64, u64)>>,
+    }
+
+    impl RemoteExec for ObservedHost<'_> {
+        fn exec(&self, argv: &[&str]) -> io::Result<ExecOut> {
+            if argv.get(2) == Some(&HASH_SCRIPT) {
+                assert_eq!(self.progress.phase(), crate::phase::HASH);
+                self.before_batch
+                    .lock()
+                    .unwrap()
+                    .push((self.progress.files(), self.progress.bytes()));
+            }
+            self.host.exec(argv)
+        }
+    }
+
+    let e = Estate::new("remote-adb-hash-progress");
+    let mut host = FakeHost::linux().with_tools(&["md5sum", "find", "stat"]);
+    host.printf = false;
+    let count = 2 * BATCH + 2;
+    let mut expected = Vec::new();
+    for i in 0..count {
+        let suffix = match i {
+            BATCH => "\nnext line",
+            _ if i == BATCH - 1 => " with space",
+            _ => "",
+        };
+        let path = format!("storage/f{i:04}{suffix}");
+        let data = (i as u16).to_le_bytes();
+        let data = &data[..1 + i % 2];
+        host.put(&format!("/{path}"), data, T0);
+        expected.push((
+            path,
+            data.len() as i64,
+            Some(FakeHost::digest("md5sum", data)),
+            "md5".to_string(),
+        ));
+    }
+    let progress = Progress::default();
+    let observed = ObservedHost {
+        host: &host,
+        progress: &progress,
+        before_batch: std::sync::Mutex::default(),
+    };
+    let url = "adb://emulator-5554//storage";
+    let scan =
+        crate::index::remote_scan_with(&e.idx, url, &observed, AgentMode::Never, None, &progress)
+            .unwrap();
+    let batch = BATCH as u64;
+    assert_eq!(
+        *observed.before_batch.lock().unwrap(),
+        [(0, 0), (batch, 3 * batch / 2), (2 * batch, 3 * batch)]
+    );
+    let totals = (count as u64, 3 * count as u64 / 2);
+    assert_eq!((progress.total_files(), progress.total_bytes()), totals);
+    assert_eq!((progress.files(), progress.bytes()), totals);
+    assert!(scan.complete);
+    assert_eq!(scan.hashed, Some(count as u64));
+    assert_eq!(remote_rows(&e, &scan.uuid), expected);
+
+    let rescan = e.add_remote(url, &host).unwrap();
+    assert_eq!(rescan.unchanged, count as u64);
+    assert_eq!(
+        host.count(|argv| argv.get(2).is_some_and(|s| s == HASH_SCRIPT)),
+        3
+    );
+}
+
+#[test]
 fn a_remote_row_with_a_sample_is_not_full_hashed_again() {
     let e = Estate::new("remote-keeps-sample");
     let h = FakeHost::linux();

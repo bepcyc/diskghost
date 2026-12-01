@@ -348,6 +348,7 @@ kbd {
    mounts stays readable at the 17 rem rail instead of sharing one prefix. */
 .drive-id { display: flex; flex-direction: column; min-width: 0; align-self: center; }
 .drive-name { font-weight: var(--weight-strong); overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.drive-name.remote-root { white-space: pre-wrap; overflow-wrap: anywhere; text-overflow: clip; }
 .drive-path { font-family: var(--font-mono); font-size: var(--text-xs); color: var(--color-muted); overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
 .drive-free { font-size: var(--text-xs); color: var(--color-muted); }
 .drive > .bar { grid-column: 2 / -1; }

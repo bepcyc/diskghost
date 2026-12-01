@@ -266,9 +266,31 @@ test("driveLines puts the distinguishing name first and the whole path second", 
   assert.deepEqual(lib.driveLines({ path: "C:\\", label: "System" }), { title: "System", sub: "C:\\" });
   assert.deepEqual(lib.driveLines({ path: "D:\\", label: "" }), { title: "D:", sub: "D:\\" });
   assert.deepEqual(lib.driveLines({ path: "E:\\Games\\", label: "Games" }), { title: "Games", sub: "E:\\Games\\" });
-  // A remembered remote names its host, not a URL fragment.
+  // A remembered remote shows the scan root and host separately.
   const remote = lib.remoteDrive({ url: "ssh://nas//storage", label: "" });
-  assert.deepEqual(lib.driveLines(remote), { title: "nas", sub: "ssh://nas//storage" });
+  assert.deepEqual(lib.driveLines(remote), { title: "/storage", sub: "nas" });
+});
+
+test("NETWORK indexed rows show the full scan root beside same-host rows and retain their own targets", () => {
+  const host = "adb://192.168.1.3:5555";
+  const parent = "/storage/3ADEA79FDEA75245";
+  const child = `${parent}/diskghost-acceptance`;
+  const sameTail = "/storage/other/diskghost-acceptance";
+  const rows = [
+    { host, root: parent, roots: [] },
+    { host, root: parent, roots: [child] },
+    { host, root: "/storage/other", roots: [sameTail] },
+  ].map(lib.locationRemoteDrive);
+  const { network } = lib.deviceTree(rows);
+
+  assert.deepEqual(network.map(lib.driveLines), [parent, child, sameTail].map((title) => ({
+    title, sub: "192.168.1.3:5555",
+  })));
+  assert.deepEqual(network.map(({ indexed, path }) => [indexed, path]), [
+    [true, `${host}/${parent}`],
+    [true, `${host}/${child}`],
+    [true, `${host}/${sameTail}`],
+  ]);
 });
 
 test("isProtectedPath tells program and game files from the user's own", () => {
@@ -316,14 +338,14 @@ test("protectedExcludes covers the protected folders and program file types", ()
 
 test("dropReclaimed removes handled copies and finished groups", () => {
   const groups = [
-    { hash: "a", size: 10, files: ["/k/a", "/x/a", "/y/a"], wasted: 20 },
-    { hash: "b", size: 5, files: ["/k/b", "/x/b"], wasted: 5 },
-    { hash: "c", size: 7, files: ["/k/c", "/x/c"], wasted: 7 },
+    { hash: "a", size: 10, files: ["/k/a", "/x/a", "/y/a"], reclaimable_by_file: [0, 0, 4], wasted: 4 },
+    { hash: "b", size: 5, files: ["/k/b", "/x/b"], reclaimable_by_file: [5, 5], wasted: 5 },
+    { hash: "c", size: 7, files: ["/k/c", "/x/c"], reclaimable_by_file: [7, 7], wasted: 7 },
   ];
   const left = lib.dropReclaimed(groups, ["/x/a", "/x/b"]);
-  assert.deepEqual(left.map((g) => [g.hash, g.files, g.wasted]), [
-    ["a", ["/k/a", "/y/a"], 10],
-    ["c", ["/k/c", "/x/c"], 7],
+  assert.deepEqual(left.map((g) => [g.hash, g.files, g.reclaimable_by_file, g.wasted]), [
+    ["a", ["/k/a", "/y/a"], [0, 4], 4],
+    ["c", ["/k/c", "/x/c"], [7, 7], 7],
   ]);
   assert.equal(groups[0].files.length, 3); // the input is not modified
   assert.deepEqual(lib.dropReclaimed(groups, []).length, 3);
@@ -379,9 +401,9 @@ test("clampInt clamps typed numbers and maps junk to null", () => {
 
 test("reclaimPlan counts every passed group and never removes protected copies while hidden", () => {
   const groups = [
-    { hash: "a", size: 10, files: ["/u/a1.jpg", "/u/a2.jpg", "/u/a3.jpg"] },
-    { hash: "b", size: 100, files: ["/u/b.dll.bak", "/Program Files/x/b.jpg"] },
-    { hash: "c", size: 7, files: ["/u/c1.txt", "/u/c2.txt"] },
+    { hash: "a", size: 10, files: ["/u/a1.jpg", "/u/a2.jpg", "/u/a3.jpg"], reclaimable_by_file: [8, 0, 4] },
+    { hash: "b", size: 100, files: ["/u/b.dll.bak", "/Program Files/x/b.jpg"], reclaimable_by_file: [0, 100] },
+    { hash: "c", size: 7, files: ["/u/c1.txt", "/u/c2.txt"], reclaimable_by_file: [7, 2] },
   ];
   const keep = new Map([["c", "/u/c2.txt"]]);
   const p = lib.reclaimPlan(groups, keep, false);
@@ -389,15 +411,17 @@ test("reclaimPlan counts every passed group and never removes protected copies w
   // a: keep first, remove 2; b: keep the program's copy, remove the user's; c: keep chosen.
   assert.deepEqual(p.jobs.map((j) => j.keep), ["/u/a1.jpg", "/Program Files/x/b.jpg", "/u/c2.txt"]);
   assert.equal(p.files, 4);
-  assert.equal(p.bytes, 10 * 2 + 100 + 7);
+  assert.equal(p.bytes, 4 + 0 + 7);
   assert.equal(p.prot, false);
   // A chosen copy that is no longer in the group falls back to the default.
   const stale = lib.reclaimPlan([groups[2]], new Map([["c", "/gone"]]), false);
   assert.equal(stale.jobs[0].keep, "/u/c1.txt");
+  assert.equal(stale.bytes, 2);
   // Only protected copies to remove and protection on: nothing to do.
-  const prot = lib.reclaimPlan([{ hash: "p", size: 5, files: ["/steamapps/a.pak", "/steamapps/b.pak"] }], new Map(), false);
+  const protectedGroup = { hash: "p", size: 5, files: ["/steamapps/a.pak", "/steamapps/b.pak"], reclaimable_by_file: [5, 5] };
+  const prot = lib.reclaimPlan([protectedGroup], new Map(), false);
   assert.equal(prot.groups, 0);
-  const protOn = lib.reclaimPlan([{ hash: "p", size: 5, files: ["/steamapps/a.pak", "/steamapps/b.pak"] }], new Map(), true);
+  const protOn = lib.reclaimPlan([protectedGroup], new Map(), true);
   assert.equal(protOn.files, 1);
   assert.equal(protOn.prot, true);
 });
@@ -510,6 +534,19 @@ test("settings keep the drives view and remembered remotes", () => {
   assert.deepEqual(s.remotes, [{ url: "ssh://a//x", label: "a" }, { url: "adb://serial//x", label: "serial" }]);
   assert.equal(lib.mergeSettings({}).drive_view, "flat");
   assert.deepEqual(lib.mergeSettings({}).remotes, []);
+});
+
+test("indexed remote URLs cover every scan root and skip local locations", () => {
+  const locations = [
+    { host: "ssh://adroid", root: "/", roots: ["/first", "/second"] },
+    { host: "adb://serial", root: "/storage", roots: [] },
+    { host: "local", root: "/", roots: ["/home"] },
+  ];
+  assert.deepEqual([...lib.indexedRemoteUrls(locations)], [
+    "ssh://adroid//first",
+    "ssh://adroid//second",
+    "adb://serial//storage",
+  ]);
 });
 
 test("diskOf strips a partition off its disk by kernel name rules", () => {

@@ -795,11 +795,26 @@ pub(crate) fn under(root: &Path, rel: &str) -> PathBuf {
     }
 }
 
+const GVFS_FUSE: &str = "fuse.gvfsd-fuse";
+
+/// Recognize GNOME's default session mount even after it has disappeared.
+fn is_session_gvfs(path: &Path) -> bool {
+    let Ok(relative) = path.strip_prefix("/run/user") else {
+        return false;
+    };
+    let mut parts = relative.components();
+    matches!(parts.next(), Some(std::path::Component::Normal(_)))
+        && parts.next().is_some_and(|part| part.as_os_str() == "gvfs")
+}
+
 /// A location is online when its mountpoint exists *and* holds the same
 /// volume: an unplugged disk usually leaves its empty mountpoint directory
 /// behind on the parent filesystem, so existence alone proves nothing.
 fn is_online(root: &Path, uuid: &str) -> bool {
-    root.is_dir() && volume(root).is_ok_and(|v| v.key == uuid && v.mount_point == root)
+    !is_session_gvfs(root)
+        && root.is_dir()
+        && volume(root)
+            .is_ok_and(|v| v.fstype != GVFS_FUSE && v.key == uuid && v.mount_point == root)
 }
 
 /// Hosts a location may live on: this machine (`local`, `localhost`) or a
@@ -1382,7 +1397,16 @@ pub(crate) fn remote_scan_with(
         abs.len() as u64,
         pending.iter().map(|(_, s, ..)| *s as u64).sum(),
     );
-    let digests = opened.hash(&abs)?;
+    let mut processed = 0;
+    let mut processed_bytes = 0;
+    let digests = opened.hash(&abs, |end| {
+        processed_bytes += pending[processed..end]
+            .iter()
+            .map(|(_, size, ..)| *size as u64)
+            .sum::<u64>();
+        processed = end;
+        progress.set_counts(processed as u64, processed_bytes);
+    })?;
     let tx = idx.conn.unchecked_transaction().map_err(db_err)?;
     let mut hashed = 0;
     {
@@ -1393,9 +1417,12 @@ pub(crate) fn remote_scan_with(
                  AND size = ?5 AND mtime_ns = ?6 AND ino = ?7",
             )
             .map_err(db_err)?;
-        for ((path, size, mtime, ino), d) in pending.iter().zip(digests) {
-            progress.files.fetch_add(1, Ordering::Relaxed);
-            progress.bytes.fetch_add(*size as u64, Ordering::Relaxed);
+        for (i, ((path, size, mtime, ino), d)) in pending.iter().zip(digests).enumerate() {
+            // The agent and trailing shell-unsafe paths had no batch callback.
+            if i >= processed {
+                progress.files.fetch_add(1, Ordering::Relaxed);
+                progress.bytes.fetch_add(*size as u64, Ordering::Relaxed);
+            }
             if let Some(d) = d {
                 hashed += set
                     .execute(params![loc, path, d, algo.as_str(), size, mtime, ino])
@@ -1467,6 +1494,12 @@ pub(crate) fn scan_with(
     }
     let root_dev = stat_of(&root_meta).dev;
     let vol = (probe.volume)(&root)?;
+    if vol.fstype == GVFS_FUSE || is_session_gvfs(&root) {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            "Use a remote URL for GVfs.",
+        ));
+    }
     let mount = vol
         .mount_point
         .to_str()
@@ -3670,6 +3703,50 @@ mod tests {
     }
 
     // ---- scanning -------------------------------------------------------
+
+    #[test]
+    fn refuses_gvfs_as_an_explicit_index_root() {
+        let d = tmpdir("gvfs-root");
+        let idx = open_db(&d);
+        let probe = Probe {
+            volume: &|root| {
+                Ok(Volume {
+                    key: "dev:0:78".into(),
+                    mount_point: root.to_path_buf(),
+                    ino_stable: false,
+                    zfs_dataset: None,
+                    fstype: GVFS_FUSE.into(),
+                })
+            },
+            ..Probe::REAL
+        };
+        let error =
+            scan_with(&idx, &d, &Options::default(), &Progress::default(), &probe).unwrap_err();
+        assert_eq!(error.kind(), io::ErrorKind::InvalidInput);
+        assert!(idx.status_without_remote_probe().unwrap().is_empty());
+        drop(idx);
+        std::fs::remove_dir_all(&d).unwrap();
+    }
+
+    #[test]
+    fn legacy_session_locations_stay_offline_and_can_be_forgotten() {
+        let d = tmpdir("legacy-gvfs");
+        let idx = open_db(&d);
+        idx.conn
+            .execute(
+                "INSERT INTO locations (uuid, root, online) VALUES (?1, ?2, 1)",
+                ["dev:0:78", "/run/user/1234/gvfs"],
+            )
+            .unwrap();
+        assert!(is_session_gvfs(Path::new("/run/user/1234/gvfs/share")));
+        assert!(!is_session_gvfs(Path::new("/run/user/1234/gvfs-backup")));
+        let status = idx.status_without_remote_probe().unwrap();
+        assert_eq!(status.len(), 1);
+        assert!(!status[0].online);
+        assert!(idx.forget(&status[0].uuid).unwrap());
+        drop(idx);
+        std::fs::remove_dir_all(&d).unwrap();
+    }
 
     #[test]
     fn rows_under_unentered_mounts_are_not_vanished() {
