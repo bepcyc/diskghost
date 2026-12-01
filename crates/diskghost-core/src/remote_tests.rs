@@ -615,6 +615,29 @@ fn index_add_ssh_records_a_remote_location_and_hashes_collisions_there() {
 }
 
 #[test]
+fn a_remote_row_with_a_sample_is_not_full_hashed_again() {
+    let e = Estate::new("remote-keeps-sample");
+    let h = FakeHost::linux();
+    h.put("/storage/a.bin", &content(1), T0);
+    h.put("/storage/b.bin", &content(1), T0);
+    e.add_remote(URL, &h).unwrap();
+    // A migrated row can already carry a valid BLAKE3 end-sample from the
+    // same content. It must not be full-hashed just because `full` is empty.
+    e.idx
+        .conn
+        .execute(
+            "UPDATE files SET full = NULL, sample = ?1 WHERE path = 'storage/a.bin'",
+            [vec![7u8; 32]],
+        )
+        .unwrap();
+    let before = h.count(|c| c.get(2).map(String::as_str) == Some(HASH_SCRIPT));
+    let s = e.add_remote(URL, &h).unwrap();
+    assert_eq!(s.unchanged, 2);
+    let after = h.count(|c| c.get(2).map(String::as_str) == Some(HASH_SCRIPT));
+    assert_eq!(after, before, "no remote full-hash call ran");
+}
+
+#[test]
 fn a_rescan_rehashes_only_what_changed_and_drops_what_vanished() {
     let e = Estate::new("remote-rescan");
     let h = FakeHost::linux();

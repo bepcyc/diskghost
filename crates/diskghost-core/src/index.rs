@@ -1278,7 +1278,7 @@ pub(crate) fn remote_scan_with(
             .conn
             .prepare(
                 "SELECT path, size, mtime_ns, ino FROM files \
-                 WHERE location_id = ?1 AND full IS NULL AND size > 0 AND size IN \
+                 WHERE location_id = ?1 AND full IS NULL AND sample IS NULL AND size > 0 AND size IN \
                    (SELECT size FROM files WHERE size > 0 GROUP BY size HAVING COUNT(*) > 1) \
                  ORDER BY path",
             )

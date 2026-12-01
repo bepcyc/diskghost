@@ -1890,7 +1890,7 @@ mod tests {
         // A remote folder is accepted only as ssh://host//abs/path: a
         // relative path could be read as an option by the host's `find`.
         match location_target("ssh://nas//storage").unwrap() {
-            LocationTarget::Remote { url, host } => {
+            LocationTarget::Remote { url, host, .. } => {
                 assert_eq!(url, "ssh://nas//storage");
                 assert_eq!(host, "nas");
             }
