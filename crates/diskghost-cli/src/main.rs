@@ -12,7 +12,7 @@ use std::sync::Arc;
 mod mcp;
 
 use clap::{Args, Parser, Subcommand, ValueEnum};
-use diskghost_core::remote::{parse_ssh_url, AgentMode};
+use diskghost_core::remote::{parse_remote_url, AgentMode};
 use diskghost_core::{
     apply as apply_plan, journal_path, make_plan, undo as undo_journal, ApplyOptions, Plan, Policy,
     RunReport, Status,
@@ -130,7 +130,7 @@ enum Command {
         /// appeared or vanished since then. Not with --max-depth.
         #[arg(long, value_name = "FILE", conflicts_with = "max_depth")]
         since: Option<PathBuf>,
-        /// A remote folder (`ssh://host/path`) is listed on the host: `auto`
+        /// A remote folder (`ssh://host/path` or `adb://serial/path`) is listed on the host: `auto`
         /// runs this program there when it can (see `index add --agent`),
         /// `never` uses the host's shell tools.
         #[arg(long, value_enum, default_value = "auto")]
@@ -282,14 +282,14 @@ enum IndexAction {
     /// Without b3sum those MD5 / SHA-1 digests are only compared with each
     /// other.
     Add {
-        /// Folders to index (local paths or ssh://host/path).
+        /// Folders to index (local paths, ssh://host/path or adb://serial/path).
         #[arg(required = true)]
         paths: Vec<PathBuf>,
         /// Role of the volume in later copy policies.
         #[arg(long, value_enum)]
         role: Option<RoleArg>,
         /// Host the volume lives on: local / localhost. A remote folder is
-        /// given as ssh://host/path instead.
+        /// given as ssh://host/path or adb://serial/path instead.
         #[arg(long, default_value = "local")]
         host: String,
         /// Remote folders: `auto` uploads this program to
@@ -1108,7 +1108,7 @@ fn run_index(json: bool, db: Option<PathBuf>, action: IndexAction) -> ExitCode {
         for p in paths {
             match ssh_url(p) {
                 Some(url) => {
-                    if let Err(e) = parse_ssh_url(url) {
+                    if let Err(e) = parse_remote_url(url) {
                         eprintln!("error: {e}");
                         return ExitCode::FAILURE;
                     }
@@ -1156,9 +1156,10 @@ fn run_index(json: bool, db: Option<PathBuf>, action: IndexAction) -> ExitCode {
             for path in &paths {
                 let scanned = match ssh_url(path) {
                     Some(url) => {
-                        let h = parse_ssh_url(url).map(|(h, _)| h).unwrap_or_default();
+                        let (scheme, h, _) = parse_remote_url(url)
+                            .unwrap_or_else(|_| ("ssh".to_string(), String::new(), String::new()));
                         with_progress(|p| index_remote(&idx, url, agent.into(), p)).and_then(|s| {
-                            idx.configure(&s.uuid, role, &format!("ssh://{h}"))
+                            idx.configure(&s.uuid, role, &format!("{scheme}://{h}"))
                                 .map(|()| s)
                         })
                     }
@@ -1211,9 +1212,10 @@ fn run_index(json: bool, db: Option<PathBuf>, action: IndexAction) -> ExitCode {
     ExitCode::SUCCESS
 }
 
-/// The `ssh://…` URL a path argument is, if it is one.
+/// The remote URL a path argument is, if it is one.
 fn ssh_url(p: &Path) -> Option<&str> {
-    p.to_str().filter(|s| s.starts_with("ssh://"))
+    p.to_str()
+        .filter(|s| s.starts_with("ssh://") || s.starts_with("adb://"))
 }
 
 fn print_index_add(path: &Path, s: &ScanSummary) {

@@ -395,14 +395,16 @@
     return out.filter((g) => g.items.length > 0);
   }
 
-  // A remembered ssh:// scan root rendered like a drive row: the label
-  // is the host so the row reads "nas" not a bare URL.
+  // A remembered remote scan root rendered like a drive row: the label
+  // is the host/serial so the row reads "nas" not a bare URL.
   function remoteDrive(r) {
-    const host = String(r.url).match(/^ssh:\/\/([^/]+)/)?.[1] || "";
+    const m = String(r.url).match(/^(ssh|adb):\/\/([^/]+)/);
+    const scheme = m?.[1] || "ssh";
+    const host = m?.[2] || "";
     return {
       path: r.url,
       label: r.label || host,
-      fs: "ssh",
+      fs: scheme,
       kind: "network",
       media: "remote",
       total: 0,
@@ -542,15 +544,17 @@
     if (/[\x00-\x1f\x7f]/.test(raw)) return { error: "locBadPath" };
     const p = raw.trim();
     if (!p) return { error: "locBadPath" };
-    if (p.startsWith("ssh://")) {
-      const m = p.match(/^ssh:\/\/([^/]*)(?:\/(.*))?$/s);
-      const host = (m && m[1]) || "";
+    if (p.startsWith("ssh://") || p.startsWith("adb://")) {
+      const m = p.match(/^(ssh|adb):\/\/([^/]*)(?:\/(.*))?$/s);
+      const scheme = (m && m[1]) || "";
+      const host = (m && m[2]) || "";
       const word = (w) => /^[A-Za-z0-9._-]+$/.test(w) && !w.startsWith("-");
-      const ok = host.includes("@") ? host.split("@").length === 2 && host.split("@").every(word) : word(host);
+      const serial = (x) => /^[A-Za-z0-9._:-]+$/.test(x) && !x.startsWith("-") && (x.match(/:/g) || []).length <= 1;
+      const ok = scheme === "adb" ? serial(host) : host.includes("@") ? host.split("@").length === 2 && host.split("@").every(word) : word(host);
       if (!ok) return { error: "locBadHost" };
-      const rel = (m && m[2]) || "";
+      const rel = (m && m[3]) || "";
       if (!rel.startsWith("/")) return { error: "locNotAbsolute" };
-      return { kind: "remote", url: p, host };
+      return { kind: "remote", url: p, scheme, host };
     }
     const abs = p.startsWith("/") || /^[A-Za-z]:[\\/]/.test(p) || p.startsWith("\\\\");
     return abs ? { kind: "local", path: p } : { error: "locNotAbsolute" };
@@ -562,8 +566,8 @@
     const m = p.match(/^([A-Za-z]:)/);
     if (m) return m[1].toLowerCase();
     if (p.startsWith("\\\\")) return crumbs(p)[0].target.toLowerCase();
-    const ssh = p.match(/^ssh:\/\/[^/]+/);
-    if (ssh) return ssh[0].toLowerCase();
+    const remote = p.match(/^(?:ssh|adb):\/\/[^/]+/);
+    if (remote) return remote[0].toLowerCase();
     return "/";
   }
 

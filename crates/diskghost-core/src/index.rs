@@ -706,15 +706,16 @@ fn is_online(root: &Path, uuid: &str) -> bool {
 }
 
 /// Hosts a location may live on: this machine (`local`, `localhost`) or a
-/// remote one reached over ssh (`ssh://host`).
+/// remote one reached over ssh or adb (`ssh://host`, `adb://serial`).
 pub fn validate_host(host: &str) -> Result<(), String> {
     match host {
         "local" | "localhost" => Ok(()),
-        other => match other.strip_prefix("ssh://") {
-            Some(h) => crate::remote::validate_remote_host(h),
-            None => Err(format!(
-                "host {other:?}: a remote location is given as an ssh://{other}/path \
-                 folder, not with --host"
+        other => match other.split_once("://") {
+            Some(("ssh", h)) => crate::remote::validate_remote_host(h),
+            Some(("adb", h)) => crate::remote::validate_adb_serial(h),
+            _ => Err(format!(
+                "host {other:?}: a remote location is given as an ssh://host/path \
+                 or adb://serial/path folder, not with --host"
             )),
         },
     }
@@ -1089,7 +1090,7 @@ fn scan_observed(
     scan_with(idx, root, opts, progress, &probe)
 }
 
-/// Index a remote folder `ssh://host/path` over ssh (see [`crate::remote`]):
+/// Index a remote folder `ssh://host/path` or `adb://serial/path` (see [`crate::remote`]):
 /// the host enumerates and hashes its own files; no content is copied.
 pub fn index_remote(
     idx: &Index,
@@ -1116,16 +1117,8 @@ pub fn index_remote_using(
     bin: Option<&crate::remote::AgentBinary>,
     progress: &Progress,
 ) -> io::Result<ScanSummary> {
-    let (host, _) = crate::remote::parse_ssh_url(url)
-        .map_err(|e| io::Error::new(io::ErrorKind::InvalidInput, e))?;
-    remote_scan_with(
-        idx,
-        url,
-        &crate::remote::SshExec::new(&host),
-        mode,
-        bin,
-        progress,
-    )
+    let x = crate::remote::RealExec::for_url(url)?;
+    remote_scan_with(idx, url, &x, mode, bin, progress)
 }
 
 /// [`index_remote`] running its commands through `x`.
@@ -1140,7 +1133,12 @@ pub(crate) fn remote_scan_with(
     // Everything the host is asked before the index changes: an
     // unreachable or unusable host records nothing.
     let opened = crate::remote::open_remote(url, x, mode, bin)?;
-    let (host, rr, cow) = (opened.host.clone(), opened.rr.clone(), opened.cow);
+    let (scheme, host, rr, cow) = (
+        opened.scheme.clone(),
+        opened.host.clone(),
+        opened.rr.clone(),
+        opened.cow,
+    );
     let (algo, transport) = (opened.algo(), opened.transport());
     let agent_note = opened.agent_note.clone();
     // A filesystem with its mountpoint, like a local volume; else the
@@ -1154,10 +1152,10 @@ pub(crate) fn remote_scan_with(
                 .unwrap_or("")
                 .trim_start_matches('/')
                 .to_string();
-            (format!("ssh://{host}/{id}"), mount.clone(), prefix)
+            (format!("{scheme}://{host}/{id}"), mount.clone(), prefix)
         }
         _ => (
-            format!("ssh://{host}:{}", rr.root),
+            format!("{scheme}://{host}:{}", rr.root),
             rr.root.clone(),
             String::new(),
         ),
@@ -1189,7 +1187,7 @@ pub(crate) fn remote_scan_with(
              transport = excluded.transport RETURNING id",
             params![
                 uuid,
-                format!("ssh://{host}"),
+                format!("{scheme}://{host}"),
                 base,
                 now_secs(),
                 cow,
@@ -2950,7 +2948,7 @@ fn sample_collisions(idx: &Index, progress: &Progress, probe: &Probe) -> io::Res
             .prepare(
                 "SELECT l.id, l.uuid, l.root, f.path, f.size, f.mtime_ns, f.ino, l.ino_stable \
                  FROM files f JOIN locations l ON l.id = f.location_id \
-                 WHERE l.host NOT LIKE 'ssh://%' \
+                 WHERE l.host NOT LIKE 'ssh://%' AND l.host NOT LIKE 'adb://%' \
                    AND f.sample IS NULL AND f.size > 0 AND (f.racy = 1 OR f.size IN \
                    (SELECT size FROM files WHERE size > 0 GROUP BY size HAVING COUNT(*) > 1)) \
                  ORDER BY l.id, f.path",
@@ -3538,12 +3536,13 @@ mod tests {
     }
 
     #[test]
-    fn only_local_and_ssh_hosts_are_accepted() {
+    fn only_local_and_remote_hosts_are_accepted() {
         assert!(validate_host("local").is_ok());
         assert!(validate_host("localhost").is_ok());
         let e = validate_host("nas.lan").unwrap_err();
-        assert!(e.contains("ssh://nas.lan/path"), "{e}");
+        assert!(e.contains("ssh://host/path"), "{e}");
         assert!(validate_host("ssh://nas.lan").is_ok());
+        assert!(validate_host("adb://192.168.1.3:5555").is_ok());
     }
 
     /// Unix-only cases: `scan()`/`scan_observed()` run the real `volume()`

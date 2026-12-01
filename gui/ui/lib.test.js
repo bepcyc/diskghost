@@ -486,12 +486,15 @@ test("drive rows group by media for the tree view", () => {
   assert.deepEqual(lib.groupDrives([]), []);
 });
 
-test("remembered remotes become drive rows under the ssh group", () => {
+test("remembered remotes become drive rows under the remote group", () => {
   const r = lib.remoteDrive({ url: "ssh://nas//storage" });
   assert.equal(r.media, "remote");
   assert.equal(r.kind, "network");
   assert.equal(r.path, "ssh://nas//storage");
   assert.equal(r.label, "nas");
+  const a = lib.remoteDrive({ url: "adb://192.168.1.3:5555//storage/x" });
+  assert.equal(a.fs, "adb");
+  assert.equal(a.label, "192.168.1.3:5555");
   // The fallback media label covers drives with no backend report.
   assert.equal(lib.driveMedia({ media: "hdd" }), "hdd");
   assert.equal(lib.driveMedia({ kind: "network" }), "remote");
@@ -653,15 +656,16 @@ test("locationTarget accepts absolute local paths", () => {
     assert.equal(lib.locationTarget(bad).error, "locNotAbsolute", bad);
 });
 
-test("locationTarget accepts only ssh://host//abs/path remotes", () => {
-  assert.deepEqual(lib.locationTarget("ssh://nas//storage"), { kind: "remote", url: "ssh://nas//storage", host: "nas" });
-  assert.deepEqual(lib.locationTarget("ssh://u@nas//"), { kind: "remote", url: "ssh://u@nas//", host: "u@nas" });
-  assert.deepEqual(lib.locationTarget("ssh://nas-1.example//a/b"), { kind: "remote", url: "ssh://nas-1.example//a/b", host: "nas-1.example" });
+test("locationTarget accepts only ssh/adb absolute remote paths", () => {
+  assert.deepEqual(lib.locationTarget("ssh://nas//storage"), { kind: "remote", url: "ssh://nas//storage", scheme: "ssh", host: "nas" });
+  assert.deepEqual(lib.locationTarget("ssh://u@nas//"), { kind: "remote", url: "ssh://u@nas//", scheme: "ssh", host: "u@nas" });
+  assert.deepEqual(lib.locationTarget("ssh://nas-1.example//a/b"), { kind: "remote", url: "ssh://nas-1.example//a/b", scheme: "ssh", host: "nas-1.example" });
   // no path, an empty one, or a relative one: the remote path must be absolute
   for (const bad of ["ssh://nas", "ssh://nas/", "ssh://nas/rel", "ssh://nas/rel/abs"])
     assert.equal(lib.locationTarget(bad).error, "locNotAbsolute", bad);
-  // empty or unsafe hosts are refused before any ssh runs
-  for (const bad of ["ssh://", "ssh:////a", "ssh://-x//a", "ssh://a b//x", "ssh://a@b@c//x", "ssh://@//x", "ssh://u@//x"])
+  assert.deepEqual(lib.locationTarget("adb://192.168.1.3:5555//storage/x"), { kind: "remote", url: "adb://192.168.1.3:5555//storage/x", scheme: "adb", host: "192.168.1.3:5555" });
+  // empty or unsafe hosts are refused before any ssh/adb runs
+  for (const bad of ["ssh://", "ssh:////a", "ssh://-x//a", "ssh://a b//x", "ssh://a@b@c//x", "ssh://@//x", "ssh://u@//x", "adb://", "adb://-x//a", "adb://a b//x", "adb://1:2:3//x"])
     assert.equal(lib.locationTarget(bad).error, "locBadHost", bad);
 });
 

@@ -81,6 +81,23 @@ fn ssh_urls_split_into_host_and_path() {
 }
 
 #[test]
+fn adb_urls_split_into_serial_and_path() {
+    let (scheme, serial, path) = parse_remote_url("adb://192.168.1.3:5555//storage/x").unwrap();
+    assert_eq!(
+        (scheme.as_str(), serial.as_str(), path.as_str()),
+        ("adb", "192.168.1.3:5555", "/storage/x")
+    );
+    assert!(parse_ssh_url("adb://192.168.1.3:5555//storage/x").is_err());
+    assert!(validate_adb_serial("192.168.1.3:5555").is_ok());
+    assert!(validate_adb_serial("emulator-5554").is_ok());
+    for bad in ["", "-x", "a b", "1:2:3"] {
+        assert!(validate_adb_serial(bad).is_err(), "{bad}");
+    }
+    assert!(crate::index::validate_host("adb://192.168.1.3:5555").is_ok());
+    assert!(crate::index::validate_host("adb://a b").is_err());
+}
+
+#[test]
 fn remote_hosts_are_validated_and_plain_names_still_refused() {
     assert!(validate_remote_host("dg-test").is_ok());
     assert!(validate_remote_host("u@nas.lan").is_ok());

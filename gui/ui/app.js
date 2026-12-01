@@ -560,11 +560,12 @@ function renderDrives() {
   $("btn-scan-all").disabled = drives.length === 0;
 }
 
-// A finished ssh:// scan is remembered as a remote drive row, deduped by
+// A finished remote scan is remembered as a drive row, deduped by
 // its URL, so the host can be re-scanned from the sidebar.
 function rememberRemote(root) {
-  if (!root.startsWith("ssh://") || settings.remotes.some((r) => r.url === root)) return;
-  settings.remotes.push({ url: root, label: root.match(/^ssh:\/\/([^/]+)/)?.[1] || "" });
+  const m = root.match(/^(ssh|adb):\/\/([^/]+)/);
+  if (!m || settings.remotes.some((r) => r.url === root)) return;
+  settings.remotes.push({ url: root, label: m[2] });
   saveSettings();
 }
 
@@ -588,13 +589,14 @@ async function loadLocations() {
 function renderLocations() {
   const rows = [];
   for (const l of locations) {
-    const remote = l.host.startsWith("ssh://");
+    const hm = l.host.match(/^(ssh|adb):\/\/(.+)$/);
+    const remote = Boolean(hm);
     const roots = [];
     for (const r of l.roots.length ? l.roots : [l.root]) {
       const target = remote ? `${l.host}/${r}` : String(r);
-      const label = remote ? `${l.host.slice(6)}:${r}` : String(r);
+      const label = remote ? `${hm[2]}:${r}` : String(r);
       const offline = l.online === false;
-      const b = el("button", { type: "button", class: "drive", disabled: offline, onclick: () => enqueue("scan", target), "aria-label": `${t("scan")} ${target}` },
+      const b = el("button", { type: "button", class: "drive", disabled: offline, onclick: () => enqueue("index", target), "aria-label": `${t("scan")} ${target}` },
         icon(remote ? "network" : "drive"),
         el("span", { class: "drive-name", text: label }),
         el("span", { class: "drive-free num", text: offline ? t("locOffline") : `${num(l.files)} ${t("files")}` }));
@@ -628,6 +630,17 @@ async function forgetLocations(locs, question) {
   if (!(await ask(question, [{ text: locs.map((l) => l.roots[0] || l.root).join(", "), cls: "path" }, { text: t("locForgetNote")(num(entries)) }], locs.length > 1 ? t("locForgetAll") : t("locForget"), true))) return;
   for (const l of locs) {
     try { await invoke("forget_location", { uuid: l.uuid }); } catch (e) { status(`${t("locForgetFailed")} ${errText(e)}`, true); break; }
+  }
+  const gone = new Set();
+  for (const l of locs) {
+    if (!/^(ssh|adb):\/\//.test(l.host)) continue;
+    for (const r of l.roots.length ? l.roots : [l.root]) gone.add(`${l.host}/${r}`);
+  }
+  const before = settings.remotes.length;
+  settings.remotes = settings.remotes.filter((r) => !gone.has(r.url));
+  if (settings.remotes.length !== before) {
+    saveSettings();
+    loadDrives();
   }
   await loadLocations();
   if (findState.pattern) runFind(findState.pattern, 0); // its hits may be gone

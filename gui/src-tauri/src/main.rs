@@ -1214,10 +1214,10 @@ fn mount_folder_drives() -> Vec<PathBuf> {
     roots
 }
 
-/// A remote folder (`ssh://host/path`): scanned over ssh, never touched
-/// as a local path.
+/// A remote folder (`ssh://host/path` or `adb://serial/path`): scanned on
+/// that host/device, never touched as a local path.
 fn is_remote_url(path: &str) -> bool {
-    path.starts_with("ssh://")
+    path.starts_with("ssh://") || path.starts_with("adb://")
 }
 
 /// Refuse to delete, trash or link anything of a remote scan: its paths
@@ -1264,12 +1264,16 @@ fn agent_binary() -> Option<diskghost_core::remote::AgentBinary> {
 }
 
 /// A folder `add_location` is allowed to index — an absolute local directory
-/// or `ssh://host//absolute/path`: the same gate `diskghost index add` and
+/// or `ssh://host//absolute/path` / `adb://serial//absolute/path`: the same gate `diskghost index add` and
 /// the MCP `add_location` apply. A relative remote path is refused: the
 /// host's own tools could read one (`-delete`, `-fprintf`…) as an option.
 enum LocationTarget {
     Local(PathBuf),
-    Remote { url: String, host: String },
+    Remote {
+        url: String,
+        scheme: String,
+        host: String,
+    },
 }
 
 fn location_target(path: &str) -> Result<LocationTarget, String> {
@@ -1277,14 +1281,15 @@ fn location_target(path: &str) -> Result<LocationTarget, String> {
         return Err("a path must be non-empty and free of control characters".to_string());
     }
     if is_remote_url(path) {
-        let (host, p) = diskghost_core::remote::parse_ssh_url(path)?;
+        let (scheme, host, p) = diskghost_core::remote::parse_remote_url(path)?;
         if !p.starts_with('/') {
             return Err(format!(
-                "{path}: the remote path must be absolute — write ssh://{host}//absolute/path"
+                "{path}: the remote path must be absolute — write {scheme}://{host}//absolute/path"
             ));
         }
         return Ok(LocationTarget::Remote {
             url: path.to_string(),
+            scheme,
             host,
         });
     }
@@ -1383,11 +1388,11 @@ async fn add_location(
                 index_scan(&idx, &p, &opts, &running.progress)
                     .and_then(|s| idx.configure(&s.uuid, None, "local").map(|()| s))
             }
-            LocationTarget::Remote { url, host } => {
+            LocationTarget::Remote { url, scheme, host } => {
                 let bin = agent_binary();
                 index_remote_using(&idx, &url, mode, bin.as_ref(), &running.progress).and_then(
                     |s| {
-                        idx.configure(&s.uuid, None, &format!("ssh://{host}"))
+                        idx.configure(&s.uuid, None, &format!("{scheme}://{host}"))
                             .map(|()| s)
                     },
                 )

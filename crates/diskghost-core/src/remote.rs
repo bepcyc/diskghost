@@ -264,6 +264,218 @@ impl RemoteExec for SshExec {
     }
 }
 
+/// The real Android Debug Bridge transport: `adb -s <serial> shell <argv, shell-quoted>`.
+///
+/// This is the shell tier only: an Android host cannot run the Linux x86_64
+/// agent, but its own `find`/`stat`/`md5sum` tools enumerate and hash on the
+/// device. Network debugging must already be authorised; `connect` is idempotent.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct AdbExec {
+    /// `host:port` or another adb serial (for example `192.168.1.3:5555`).
+    pub serial: String,
+    /// The adb program: `adb`, or `$DISKGHOST_ADB` when set.
+    pub adb: String,
+}
+
+impl AdbExec {
+    pub fn new(serial: &str) -> AdbExec {
+        AdbExec {
+            serial: serial.to_string(),
+            adb: std::env::var("DISKGHOST_ADB").unwrap_or_else(|_| "adb".to_string()),
+        }
+    }
+
+    /// Ask adb to connect to a network serial. Already-connected devices exit
+    /// successfully as well; an authorisation problem surfaces in the shell probe.
+    pub fn connect(&self) -> io::Result<()> {
+        if !self.serial.contains(':') {
+            return Ok(());
+        }
+        let out = Command::new(&self.adb)
+            .args(["connect", &self.serial])
+            .stdin(Stdio::null())
+            .output()?;
+        if out.status.success() {
+            Ok(())
+        } else {
+            Err(io::Error::new(
+                io::ErrorKind::ConnectionRefused,
+                format!(
+                    "adb connect {} failed: {}",
+                    self.serial,
+                    String::from_utf8_lossy(&out.stderr).trim()
+                ),
+            ))
+        }
+    }
+
+    /// The arguments given to adb for `argv`.
+    pub fn args(&self, argv: &[&str]) -> Vec<String> {
+        let command: Vec<String> = argv.iter().map(|a| shell_quote(a)).collect();
+        vec![
+            "-s".into(),
+            self.serial.clone(),
+            "shell".into(),
+            command.join(" "),
+        ]
+    }
+
+    fn command(&self, argv: &[&str]) -> Command {
+        let mut c = Command::new(&self.adb);
+        c.args(self.args(argv));
+        c
+    }
+}
+
+impl RemoteExec for AdbExec {
+    fn exec(&self, argv: &[&str]) -> io::Result<ExecOut> {
+        let out = self.command(argv).stdin(Stdio::null()).output()?;
+        Ok(ExecOut {
+            stdout: out.stdout,
+            stderr: out.stderr,
+            code: out.status.code().unwrap_or(-1),
+        })
+    }
+
+    fn exec_stdin(&self, argv: &[&str], input: &[u8]) -> io::Result<ExecOut> {
+        use std::io::Write;
+        let mut child = self
+            .command(argv)
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .spawn()?;
+        let mut stdin = child.stdin.take().expect("piped stdin");
+        let out = std::thread::scope(|s| {
+            let writer = s.spawn(move || {
+                let _ = stdin.write_all(input);
+            });
+            let out = child.wait_with_output();
+            let _ = writer.join();
+            out
+        })?;
+        Ok(ExecOut {
+            stdout: out.stdout,
+            stderr: out.stderr,
+            code: out.status.code().unwrap_or(-1),
+        })
+    }
+
+    fn exec_live(
+        &self,
+        argv: &[&str],
+        input: Option<&[u8]>,
+        on_chunk: &mut dyn FnMut(&[u8]),
+    ) -> io::Result<ExecOut> {
+        use std::io::{Read, Write};
+        let mut child = self
+            .command(argv)
+            .stdin(if input.is_some() {
+                Stdio::piped()
+            } else {
+                Stdio::null()
+            })
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .spawn()?;
+        let mut stdin = child.stdin.take();
+        let mut stdout = child.stdout.take().expect("piped stdout");
+        let mut stderr = child.stderr.take().expect("piped stderr");
+        let (res, stdout_bytes, stderr_bytes) = std::thread::scope(|s| {
+            let err = s.spawn(move || {
+                let mut v = Vec::new();
+                let _ = stderr.read_to_end(&mut v);
+                v
+            });
+            let wr = stdin.take().map(|mut w| {
+                let input = input.unwrap_or_default();
+                s.spawn(move || {
+                    let _ = w.write_all(input);
+                })
+            });
+            let mut out = Vec::new();
+            let mut buf = [0u8; 64 * 1024];
+            let res = loop {
+                match stdout.read(&mut buf) {
+                    Ok(0) => break Ok(()),
+                    Ok(n) => {
+                        out.extend_from_slice(&buf[..n]);
+                        on_chunk(&buf[..n]);
+                    }
+                    Err(e) if e.kind() == io::ErrorKind::Interrupted => continue,
+                    Err(e) => break Err(e),
+                }
+            };
+            if res.is_err() {
+                let _ = child.kill();
+            }
+            if let Some(h) = wr {
+                let _ = h.join();
+            }
+            let err = err.join().unwrap_or_default();
+            (res, out, err)
+        });
+        res?;
+        let status = child.wait()?;
+        Ok(ExecOut {
+            stdout: stdout_bytes,
+            stderr: stderr_bytes,
+            code: status.code().unwrap_or(-1),
+        })
+    }
+}
+
+/// The transport a `ssh://` or `adb://` URL uses in a real scan.
+pub enum RealExec {
+    Ssh(SshExec),
+    Adb(AdbExec),
+}
+
+impl RealExec {
+    /// Build the executor for `url` and perform its cheap connection step.
+    pub fn for_url(url: &str) -> io::Result<RealExec> {
+        let (scheme, host, _) =
+            parse_remote_url(url).map_err(|e| io::Error::new(io::ErrorKind::InvalidInput, e))?;
+        match scheme.as_str() {
+            "ssh" => Ok(RealExec::Ssh(SshExec::new(&host))),
+            "adb" => {
+                let x = AdbExec::new(&host);
+                x.connect()?;
+                Ok(RealExec::Adb(x))
+            }
+            _ => unreachable!("parse_remote_url accepts ssh/adb only"),
+        }
+    }
+}
+
+impl RemoteExec for RealExec {
+    fn exec(&self, argv: &[&str]) -> io::Result<ExecOut> {
+        match self {
+            RealExec::Ssh(x) => x.exec(argv),
+            RealExec::Adb(x) => x.exec(argv),
+        }
+    }
+
+    fn exec_stdin(&self, argv: &[&str], input: &[u8]) -> io::Result<ExecOut> {
+        match self {
+            RealExec::Ssh(x) => x.exec_stdin(argv, input),
+            RealExec::Adb(x) => x.exec_stdin(argv, input),
+        }
+    }
+
+    fn exec_live(
+        &self,
+        argv: &[&str],
+        input: Option<&[u8]>,
+        on_chunk: &mut dyn FnMut(&[u8]),
+    ) -> io::Result<ExecOut> {
+        match self {
+            RealExec::Ssh(x) => x.exec_live(argv, input, on_chunk),
+            RealExec::Adb(x) => x.exec_live(argv, input, on_chunk),
+        }
+    }
+}
+
 /// POSIX shell single-quoting: `'…'`, with each `'` as `'\''`.
 pub fn shell_quote(s: &str) -> String {
     format!("'{}'", s.replace('\'', r"'\''"))
@@ -279,18 +491,49 @@ pub fn shell_safe(s: &str) -> bool {
     !s.contains('\\')
 }
 
-/// Split `ssh://host/path` into (host, path). The path is everything after
-/// the host's `/`: `ssh://h//storage` is `/storage`, `ssh://h/data` is
-/// `data` relative to the remote home, `ssh://h` and `ssh://h/` are the
-/// home itself (`.`).
-pub fn parse_ssh_url(url: &str) -> Result<(String, String), String> {
-    let rest = url
-        .strip_prefix("ssh://")
-        .ok_or_else(|| format!("not an ssh:// URL: {url:?}"))?;
+/// Split `ssh://host/path` or `adb://serial/path` into (scheme, host, path).
+/// The path is everything after the host's `/`: `scheme://h//storage` is
+/// `/storage`, `scheme://h/data` is `data` relative to the remote home,
+/// `scheme://h` and `scheme://h/` are the home itself (`.`).
+pub fn parse_remote_url(url: &str) -> Result<(String, String, String), String> {
+    let (scheme, rest) = url
+        .split_once("://")
+        .ok_or_else(|| format!("not a remote URL: {url:?}"))?;
     let (host, path) = rest.split_once('/').unwrap_or((rest, ""));
-    validate_remote_host(host).map_err(|e| format!("{url:?}: {e}"))?;
+    match scheme {
+        "ssh" => validate_remote_host(host).map_err(|e| format!("{url:?}: {e}"))?,
+        "adb" => validate_adb_serial(host).map_err(|e| format!("{url:?}: {e}"))?,
+        _ => return Err(format!("not an ssh:// or adb:// URL: {url:?}")),
+    }
     let path = if path.is_empty() { "." } else { path };
-    Ok((host.to_string(), path.to_string()))
+    Ok((scheme.to_string(), host.to_string(), path.to_string()))
+}
+
+/// Split `ssh://host/path` into (host, path); see [`parse_remote_url`].
+pub fn parse_ssh_url(url: &str) -> Result<(String, String), String> {
+    let (scheme, host, path) = parse_remote_url(url)?;
+    if scheme != "ssh" {
+        return Err(format!("not an ssh:// URL: {url:?}"));
+    }
+    Ok((host, path))
+}
+
+/// An adb serial can only be read as a serial, never as an option: letters,
+/// digits, `.`, `-`, `_` and one optional `:port`.
+pub fn validate_adb_serial(serial: &str) -> Result<(), String> {
+    let ok = !serial.is_empty()
+        && !serial.starts_with('-')
+        && serial
+            .chars()
+            .all(|c| c.is_ascii_alphanumeric() || matches!(c, '.' | '-' | '_' | ':'))
+        && serial.matches(':').count() <= 1;
+    if ok {
+        Ok(())
+    } else {
+        Err(format!(
+            "bad adb serial {serial:?}: use host:port or a device serial              (letters, digits, '.', '-', '_', one ':')"
+        ))
+    }
 }
 
 /// A host name ssh can only read as a host: letters, digits, `.`, `-`, `_`
@@ -316,9 +559,9 @@ pub fn validate_remote_host(host: &str) -> Result<(), String> {
     }
 }
 
-/// Whether a location's `host` column names a remote host (`ssh://…`).
+/// Whether a location's `host` column names a remote host (`ssh://…` or `adb://…`).
 pub fn is_remote_host(host: &str) -> bool {
-    host.starts_with("ssh://")
+    host.starts_with("ssh://") || host.starts_with("adb://")
 }
 
 /// A digest algorithm a row's `full` hash was made with.
@@ -961,12 +1204,25 @@ pub fn remote_online(x: &dyn RemoteExec, root: &str) -> bool {
     shell_safe(root) && run(x, &["test", "-d", root]).is_ok_and(|o| o.code == 0)
 }
 
-/// [`remote_online`] over real ssh, for a `host` column (`ssh://h`).
+/// [`remote_online`] over the real transport, for a `host` column
+/// (`ssh://h` or `adb://serial`). Kept under the historical name because
+/// the index probe is generic over remote schemes.
 pub fn ssh_online(host: &str, root: &str) -> bool {
-    match host.strip_prefix("ssh://") {
-        Some(h) if validate_remote_host(h).is_ok() => remote_online(&SshExec::new(h), root),
-        _ => false,
-    }
+    let Some((scheme, h)) = host.split_once("://") else {
+        return false;
+    };
+    let x = match scheme {
+        "ssh" if validate_remote_host(h).is_ok() => RealExec::Ssh(SshExec::new(h)),
+        "adb" if validate_adb_serial(h).is_ok() => {
+            let a = AdbExec::new(h);
+            if a.connect().is_err() {
+                return false;
+            }
+            RealExec::Adb(a)
+        }
+        _ => return false,
+    };
+    remote_online(&x, root)
 }
 
 // ---- the agent tier (M5) ---------------------------------------------
@@ -1547,7 +1803,9 @@ fn agent_error(frame: &serde_json::Value) -> Option<io::Error> {
 /// What [`remote_listing`] found under one `ssh://` folder.
 #[derive(Debug, Clone)]
 pub struct RemoteListing {
-    /// The host as given (`host` or `user@host`).
+    /// `ssh` or `adb`.
+    pub scheme: String,
+    /// The host as given (`host`, `user@host` or an adb serial).
     pub host: String,
     /// The folder's canonical absolute path on the host.
     pub root: String,
@@ -1564,10 +1822,10 @@ pub struct RemoteListing {
 }
 
 impl RemoteListing {
-    /// `ssh://host//abs/root`: the tree's root — a URL that scans the same
-    /// folder again and can never be mistaken for a local path.
+    /// `<scheme>://host//abs/root`: the tree's root — a URL that scans the
+    /// same folder again and can never be mistaken for a local path.
     pub fn url(&self) -> String {
-        format!("ssh://{}/{}", self.host, self.root)
+        format!("{}://{}/{}", self.scheme, self.host, self.root)
     }
 
     /// The listing as a browsable tree rooted at [`RemoteListing::url`].
@@ -1609,9 +1867,8 @@ pub fn remote_listing_using(
     bin: Option<&AgentBinary>,
     progress: &crate::Progress,
 ) -> io::Result<RemoteListing> {
-    let (host, _) =
-        parse_ssh_url(url).map_err(|e| io::Error::new(io::ErrorKind::InvalidInput, e))?;
-    remote_listing_with(url, &SshExec::new(&host), mode, bin, progress)
+    let x = RealExec::for_url(url)?;
+    remote_listing_with(url, &x, mode, bin, progress)
 }
 
 /// [`remote_listing`] running its commands through `x`.
@@ -1640,6 +1897,7 @@ pub(crate) fn remote_listing_with(
         Ordering::Relaxed,
     );
     Ok(RemoteListing {
+        scheme: opened.scheme.clone(),
         host: opened.host.clone(),
         root: opened.rr.root.clone(),
         listing,
@@ -1661,6 +1919,8 @@ pub(crate) enum Tier<'a> {
 
 /// A remote folder ready to list: host probed, tier chosen, root resolved.
 pub(crate) struct Opened<'a> {
+    /// `ssh` or `adb`.
+    pub(crate) scheme: String,
     pub(crate) host: String,
     x: &'a dyn RemoteExec,
     tier: Tier<'a>,
@@ -1715,8 +1975,8 @@ pub(crate) fn open_remote<'a>(
     mode: AgentMode,
     bin: Option<&AgentBinary>,
 ) -> io::Result<Opened<'a>> {
-    let (host, path) =
-        parse_ssh_url(url).map_err(|e| io::Error::new(io::ErrorKind::InvalidInput, e))?;
+    let (scheme, host, path) =
+        parse_remote_url(url).map_err(|e| io::Error::new(io::ErrorKind::InvalidInput, e))?;
     let (info, caps) = probe_host(x).map_err(|e| {
         if e.kind() == io::ErrorKind::PermissionDenied {
             shell_unavailable(&host, &e.to_string())
@@ -1724,17 +1984,26 @@ pub(crate) fn open_remote<'a>(
             e
         }
     })?;
-    // The top tier: our own agent on the host, when it runs there.
-    let (agent_path, agent_note) = match (mode, bin) {
-        (AgentMode::Never, _) => (None, None),
-        (AgentMode::Auto, None) => (
+    // The top tier on ssh: our own agent on the host, when it runs there.
+    // adb devices cannot run the Linux x86_64 agent, so adb deliberately uses
+    // the device shell tier and nothing is uploaded.
+    let (agent_path, agent_note) = if scheme == "adb" {
+        (
             None,
-            Some("this build cannot serve as an agent (only a Linux x86_64 build can)".into()),
-        ),
-        (AgentMode::Auto, Some(b)) => match ensure_agent_why(x, &info, b) {
-            Ok(p) => (Some(p), None),
-            Err(why) => (None, Some(why)),
-        },
+            Some("adb uses the device shell tier; no agent is uploaded".into()),
+        )
+    } else {
+        match (mode, bin) {
+            (AgentMode::Never, _) => (None, None),
+            (AgentMode::Auto, None) => (
+                None,
+                Some("this build cannot serve as an agent (only a Linux x86_64 build can)".into()),
+            ),
+            (AgentMode::Auto, Some(b)) => match ensure_agent_why(x, &info, b) {
+                Ok(p) => (Some(p), None),
+                Err(why) => (None, Some(why)),
+            },
+        }
     };
     // Without the agent, the host's own tools (and without those nothing:
     // the probe's "unusable" error).
@@ -1762,6 +2031,7 @@ pub(crate) fn open_remote<'a>(
         }
     };
     Ok(Opened {
+        scheme,
         host,
         x,
         tier,

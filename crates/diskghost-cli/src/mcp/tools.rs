@@ -8,7 +8,7 @@ use std::io::Write;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
-use diskghost_core::remote::{parse_ssh_url, AgentMode};
+use diskghost_core::remote::{parse_remote_url, AgentMode};
 use diskghost_core::{
     diff, disk_space, index_dupes, index_remote, index_scan, is_cow_fs, is_rotational, make_plan,
     validate_globs, volume_uuid, Index, IndexDupesReport, IndexReportOptions, LocalMount,
@@ -77,12 +77,12 @@ pub(crate) fn definitions() -> Vec<Value> {
             "description": "Index a local folder on an sshfs mount anyway. Default false: refused with error code sshfs_root, whose url field is the ssh:// location of the same folder (listed by the host itself, not one network round trip per file)."},
     });
     let agent = json!({"type": "string", "enum": ["auto", "never"],
-        "description": "ssh:// only. auto (default): copy this program once to ~/.cache/diskghost/ on the host (mv -n, never overwrites, not a user file) and let it list and hash there; falls back to the host's shell tools and says why in agent_note. never: shell tools only, nothing is uploaded."});
+        "description": "ssh:// only (adb:// never uploads). auto (default): copy this program once to ~/.cache/diskghost/ on the host (mv -n, never overwrites, not a user file) and let it list and hash there; falls back to the host's shell tools and says why in agent_note. never: shell tools only, nothing is uploaded."});
     let mut scan_props = walk.as_object().cloned().unwrap_or_default();
     scan_props.insert("agent".into(), agent.clone());
     let mut add_props = scan_props.clone();
     add_props.insert("path".into(), json!({"type": "string",
-        "description": "An absolute local folder, or ssh://host//absolute/path (note the double slash; a relative remote path is refused)."}));
+        "description": "An absolute local folder, or ssh://host//absolute/path / adb://serial//absolute/path (note the double slash; a relative remote path is refused)."}));
     add_props.insert("role".into(), json!({"type": "string", "enum": ["normal", "master", "scratch"],
         "description": "Role of the volume in later copy policies: master = the copy to keep, scratch = copies here are expendable."}));
     let mut start_props = scan_props;
@@ -108,7 +108,7 @@ pub(crate) fn definitions() -> Vec<Value> {
         def(
             "add_location",
             "Add a location and scan it",
-            "Index a new folder: an absolute local path or ssh://host//abs/path. Validates the argument, then starts a background scan job and returns its job_id immediately; poll job_status. Only the index is written, never the scanned files. A scan killed mid-way (server stopped) records nothing for a local folder: rerun it. For ssh with agent=auto this program is copied once to ~/.cache/diskghost/ on the host.",
+            "Index a new folder: an absolute local path or ssh://host//abs/path / adb://serial//abs/path. Validates the argument, then starts a background scan job and returns its job_id immediately; poll job_status. Only the index is written, never the scanned files. A scan killed mid-way (server stopped) records nothing for a local folder: rerun it. For ssh with agent=auto this program is copied once to ~/.cache/diskghost/ on the host.",
             Value::Object(add_props), &["path"], false, false,
         ),
         def(
@@ -367,7 +367,11 @@ fn agent_arg(m: &Map<String, Value>) -> Result<AgentMode, ToolError> {
 #[derive(Clone)]
 enum Target {
     Local(PathBuf),
-    Remote { url: String, host: String },
+    Remote {
+        url: String,
+        scheme: String,
+        host: String,
+    },
 }
 
 impl Target {
@@ -388,14 +392,14 @@ fn parse_target(s: &str) -> Result<Target, ToolError> {
             "path must be non-empty and free of control characters",
         ));
     }
-    if s.starts_with("ssh://") {
-        let (host, path) = parse_ssh_url(s).map_err(ToolError::invalid)?;
-        // The path half is model input as well. Only `ssh://host//abs/path`
+    if s.starts_with("ssh://") || s.starts_with("adb://") {
+        let (scheme, host, path) = parse_remote_url(s).map_err(ToolError::invalid)?;
+        // The path half is model input as well. Only `<scheme>://host//abs/path`
         // is accepted: a relative path (`-delete`, `-fprintf…`) could be
         // read as an option by the remote `find`.
         if !path.starts_with('/') {
             return Err(ToolError::invalid(format!(
-                "{s:?}: the remote path must be absolute — write ssh://{host}//absolute/path"
+                "{s:?}: the remote path must be absolute — write {scheme}://{host}//absolute/path"
             )));
         }
         if !diskghost_core::remote::shell_safe(&path) {
@@ -405,6 +409,7 @@ fn parse_target(s: &str) -> Result<Target, ToolError> {
         }
         return Ok(Target::Remote {
             url: s.to_string(),
+            scheme,
             host,
         });
     }
@@ -559,7 +564,9 @@ fn list_drives(ctx: &Arc<Ctx>, args: &Value) -> R {
     Ok(json!({
         "db": ctx.db,
         "drives": drives,
+        // Historical name kept for callers; adb rows are included too.
         "remembered_ssh": remembered,
+        "remembered_remotes": remembered,
         "warnings": warnings,
     }))
 }
@@ -945,10 +952,12 @@ fn scan_work(
             let scanned = match &spec.target {
                 Target::Local(path) => index_scan(&idx, path, &opts, p)
                     .and_then(|s| idx.configure(&s.uuid, spec.role, "local").map(|()| s)),
-                Target::Remote { url, host } => index_remote(&idx, url, agent, p).and_then(|s| {
-                    idx.configure(&s.uuid, spec.role, &format!("ssh://{host}"))
-                        .map(|()| s)
-                }),
+                Target::Remote { url, scheme, host } => {
+                    index_remote(&idx, url, agent, p).and_then(|s| {
+                        idx.configure(&s.uuid, spec.role, &format!("{scheme}://{host}"))
+                            .map(|()| s)
+                    })
+                }
             };
             let s = scanned.map_err(|e| ToolError::from_io(&db, &e))?;
             summaries.push(serde_json::to_value(&s).unwrap_or(Value::Null));
@@ -1096,10 +1105,10 @@ fn start_scan(ctx: &Arc<Ctx>, args: &Value) -> R {
                 Target::Local(p) => {
                     !diskghost_core::remote::is_remote_host(&l.host) && inside(p, &l.root)
                 }
-                Target::Remote { url, host } => {
-                    l.host == format!("ssh://{host}")
-                        && parse_ssh_url(url)
-                            .is_ok_and(|(_, path)| inside(Path::new(&path), &l.root))
+                Target::Remote { url, scheme, host } => {
+                    l.host == format!("{scheme}://{host}")
+                        && parse_remote_url(url)
+                            .is_ok_and(|(_, _, path)| inside(Path::new(&path), &l.root))
                 }
             });
             if !known {
