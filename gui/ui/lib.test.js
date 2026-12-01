@@ -730,3 +730,59 @@ test("indexJobView maps shared-registry rows to sidebar state", () => {
   assert.deepEqual([odd.icon, odd.key, odd.state], ["alert", "stInterrupted", "bogus"]);
   assert.equal(lib.indexJobView(null).state, "interrupted");
 });
+
+test("Scan all restarts finished scans and keeps active targets deduplicated", () => {
+  const { readFileSync } = require("node:fs");
+  const { join } = require("node:path");
+  const { runInNewContext } = require("node:vm");
+  const clicks = new Map();
+  const starts = [];
+  const scenario = runInNewContext(
+    readFileSync(join(__dirname, "app.js"), "utf8") + `
+    renderAll = renderQueueInfo = () => {};
+    runJob = (job) => {
+      job.state = "running";
+      starts.push(job.kind + ":" + job.root);
+    };
+    settings.parallel = 1;
+    drives = [{ path: "/adhoc" }, { path: "/indexed", indexed: true }];
+    ({
+      finishNext() {
+        jobs.find((job) => job.state === "running").state = "done";
+        pump();
+      },
+      singleRowClick() { enqueue("scan", "/adhoc"); },
+    });
+    `,
+    {
+      ...lib,
+      starts,
+      navigator: { userAgent: "Linux" },
+      window: { __TAURI__: { core: { invoke: () => new Promise(() => {}) } }, addEventListener() {} },
+      document: {
+        addEventListener() {},
+        getElementById(id) {
+          return { addEventListener(event, callback) {
+            if (event === "click") clicks.set(id, callback);
+          } };
+        },
+      },
+      setInterval() {},
+    },
+    { filename: "app.js" },
+  );
+  const scanAll = clicks.get("btn-scan-all");
+  scanAll();
+  scanAll(); // One running, one queued.
+  assert.deepEqual(starts, ["scan:/adhoc"]);
+  scenario.finishNext();
+  assert.deepEqual(starts, ["scan:/adhoc", "index:/indexed"]);
+  scenario.finishNext();
+  scenario.singleRowClick();
+  assert.equal(starts.length, 2, "single-row click still selects its completed result");
+
+  scanAll();
+  assert.deepEqual(starts, ["scan:/adhoc", "index:/indexed", "scan:/adhoc"]);
+  scenario.finishNext();
+  assert.deepEqual(starts, ["scan:/adhoc", "index:/indexed", "scan:/adhoc", "index:/indexed"]);
+});

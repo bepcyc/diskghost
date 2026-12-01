@@ -20,6 +20,9 @@ diskghost-core = { path = "../../crates/diskghost-core" }
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
 
+[target.'cfg(target_os = "linux")'.dependencies]
+gtk = "0.18"
+
 [profile.release]
 lto = true
 codegen-units = 1

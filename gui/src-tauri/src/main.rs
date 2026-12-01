@@ -1699,6 +1699,22 @@ fn main() {
         };
         std::process::exit(code);
     }
+    let context = tauri::generate_context!();
+    #[cfg(target_os = "linux")]
+    let context = {
+        let mut context = context;
+        let config = &mut context.config_mut().app;
+        // GTK owns the application ID on the session bus and forwards
+        // subsequent activations to the primary process.
+        config.enable_gtk_app_id = true;
+        config
+            .windows
+            .iter_mut()
+            .find(|win| win.label == "main")
+            .expect("Diskghost main window configuration")
+            .create = false;
+        context
+    };
     tauri::Builder::default()
         .plugin(tauri_plugin_dialog::init())
         .setup(|app| {
@@ -1708,6 +1724,47 @@ fn main() {
                 hashes: Mutex::new(None),
                 helper: Mutex::new(None),
             });
+            #[cfg(target_os = "linux")]
+            {
+                // A forwarded GTK activation also emits Ready. Tauri would
+                // otherwise create the configured window on every Ready.
+                let config = app
+                    .config()
+                    .app
+                    .windows
+                    .iter()
+                    .find(|win| win.label == "main")
+                    .expect("Diskghost main window configuration");
+                use gtk::prelude::*;
+                let window = tauri::WebviewWindowBuilder::from_config(app.handle(), config)?
+                    .build()?
+                    .gtk_window()?;
+                // GNOME X11 withholds a server-decorated window until its
+                // frame helper responds. Give the X11 window a native GTK
+                // titlebar before showing it, so it can map without that helper.
+                if window.display().type_().name() == "GdkX11Display" && window.titlebar().is_none()
+                {
+                    let titlebar = gtk::HeaderBar::new();
+                    titlebar.set_title(window.title().as_deref());
+                    titlebar.set_has_subtitle(false);
+                    titlebar.set_show_close_button(true);
+                    window.set_titlebar(Some(&titlebar));
+                }
+                let gtk_app = window
+                    .application()
+                    .ok_or("Diskghost GTK application unavailable")?;
+                if let Some(connection) = gtk_app.dbus_connection() {
+                    // Local scanning and the X11 Clipboard can still work when
+                    // session services disconnect while the display stays up.
+                    connection.set_exit_on_close(false);
+                }
+                let window = window.downgrade();
+                gtk_app.connect_activate(move |_| {
+                    if let Some(window) = window.upgrade() {
+                        window.present();
+                    }
+                });
+            }
             place_window(app.handle());
             Ok(())
         })
@@ -1735,7 +1792,7 @@ fn main() {
             find_indexed_files,
             list_index_jobs
         ])
-        .run(tauri::generate_context!())
+        .run(context)
         .expect("error while running Diskghost");
 }
 
@@ -1830,13 +1887,19 @@ mod tests {
         }
         let db = d.join("index.db");
         // No index yet: no hit, and nothing is created.
-        assert!(find_in(&db, "txt", None, None, None).unwrap().files.is_empty());
+        assert!(find_in(&db, "txt", None, None, None)
+            .unwrap()
+            .files
+            .is_empty());
         assert!(!db.exists());
         let idx = Index::open(&db).unwrap();
         let s = index_scan(&idx, &tree, &Options::default(), &Progress::default()).unwrap();
         drop(idx);
         let all = find_in(&db, "TXT", None, None, None).unwrap();
-        assert_eq!((all.files.len(), all.limit, all.more), (3, FIND_DEFAULT_LIMIT, false));
+        assert_eq!(
+            (all.files.len(), all.limit, all.more),
+            (3, FIND_DEFAULT_LIMIT, false)
+        );
         assert!(all.files.iter().all(|f| f.location_uuid == s.uuid));
         let p1 = find_in(&db, ".txt", Some(2), Some(0), None).unwrap();
         assert_eq!((p1.files.len(), p1.more), (2, true));
@@ -1846,8 +1909,14 @@ mod tests {
         let sub = sub.to_string_lossy().into_owned();
         let only = find_in(&db, "txt", None, None, Some(&sub)).unwrap();
         assert_eq!(only.files.len(), 1, "only under {sub}");
-        assert!(find_in(&db, "txt", None, None, Some("no-such-uuid")).unwrap().files.is_empty());
-        assert_eq!(find_in(&db, "x", Some(99_999), None, None).unwrap().limit, FIND_MAX_LIMIT);
+        assert!(find_in(&db, "txt", None, None, Some("no-such-uuid"))
+            .unwrap()
+            .files
+            .is_empty());
+        assert_eq!(
+            find_in(&db, "x", Some(99_999), None, None).unwrap().limit,
+            FIND_MAX_LIMIT
+        );
         assert!(find_in(&db, "", None, None, None).unwrap().files.is_empty());
         let _ = std::fs::remove_dir_all(&d);
     }

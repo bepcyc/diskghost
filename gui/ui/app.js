@@ -772,7 +772,7 @@ function dupeOpts(includeProt) {
   return o;
 }
 
-function enqueue(kind, path, { select = true, includeProt = false, locExclude = [], locAgent = "auto" } = {}) {
+function enqueue(kind, path, { select = true, refresh = false, includeProt = false, locExclude = [], locAgent = "auto" } = {}) {
   path = String(path || "").trim();
   if (!path) {
     status(t("enterPath"), true);
@@ -780,13 +780,14 @@ function enqueue(kind, path, { select = true, includeProt = false, locExclude = 
     return null;
   }
   const opts = kind === "dupes" ? dupeOpts(includeProt) : kind === "index" ? { exclude: locExclude, agent: locAgent } : walkOpts();
-  // The same scan again: just show it (Rescan walks it afresh).
-  const same = jobs.find((j) => j.kind === kind && j.root === path && j.state !== "error" &&
+  const sameTarget = (j) => j.kind === kind && j.root === path;
+  // A bulk refresh joins work already in flight even if the options changed.
+  const inFlight = refresh && jobs.find((j) => sameTarget(j) && (j.state === "running" || j.state === "queued"));
+  const same = inFlight || jobs.find((j) => sameTarget(j) && j.state !== "error" &&
     JSON.stringify(j.opts) === JSON.stringify(opts));
   if (same) {
     if (select) selectJob(same.id);
-    // Asking again for a scan that was cancelled means: scan it for real.
-    if (same.state === "cancelled") rescan(same);
+    if (refresh || same.state === "cancelled") rescan(same);
     return same;
   }
   const j = {
@@ -2285,7 +2286,7 @@ $("btn-dupes").addEventListener("click", () => enqueue("dupes", $("path").value.
 $("btn-browse").addEventListener("click", browse);
 $("btn-settings").addEventListener("click", () => openSettings());
 $("btn-excludes").addEventListener("click", () => openSettings(true));
-$("btn-scan-all").addEventListener("click", () => drives.forEach((d, i) => enqueue(d.indexed ? "index" : "scan", d.path, { select: i === 0 })));
+$("btn-scan-all").addEventListener("click", () => drives.forEach((d, i) => enqueue(d.indexed ? "index" : "scan", d.path, { select: i === 0, refresh: true })));
 $("btn-drives-refresh").addEventListener("click", loadDrives);
 $("btn-drive-view").addEventListener("click", () => {
   settings.drive_view = settings.drive_view === "tree" ? "flat" : "tree";

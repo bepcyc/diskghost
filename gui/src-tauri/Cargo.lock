@@ -665,6 +665,7 @@ name = "diskghost-gui"
 version = "0.15.13"
 dependencies = [
  "diskghost-core",
+ "gtk",
  "serde",
  "serde_json",
  "tauri",
