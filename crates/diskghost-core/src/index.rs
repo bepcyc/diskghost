@@ -248,13 +248,13 @@ fn scan_scope_candidates(
     loc: i64,
     prefix: &str,
     remote: bool,
-) -> rusqlite::Result<Vec<Candidate>> {
+    mut visit: impl FnMut(Candidate) -> rusqlite::Result<()>,
+) -> rusqlite::Result<()> {
     let digest = if remote {
         "full IS NULL AND sample IS NULL"
     } else {
         "sample IS NULL"
     };
-    let mut out = Vec::new();
     if prefix.is_empty() {
         let sql = format!(
             "SELECT path, size, mtime_ns, ino, racy FROM files \
@@ -263,7 +263,7 @@ fn scan_scope_candidates(
         let mut st = conn.prepare(&sql)?;
         let rows = st.query_map([loc], candidate)?;
         for row in rows {
-            out.push(row?);
+            visit(row?)?;
         }
     } else {
         let sql = format!(
@@ -276,10 +276,10 @@ fn scan_scope_candidates(
         let mut st = conn.prepare(&sql)?;
         let rows = st.query_map(params![loc, lower, upper], candidate)?;
         for row in rows {
-            out.push(row?);
+            visit(row?)?;
         }
     }
-    Ok(out)
+    Ok(())
 }
 
 fn candidate(r: &rusqlite::Row<'_>) -> rusqlite::Result<Candidate> {
@@ -1421,7 +1421,7 @@ fn remote_pending(
     let mut out = BTreeMap::new();
     let mut sized = HashSet::new();
     let mut collision_by_size = HashMap::new();
-    for c in scan_scope_candidates(conn, loc, prefix, true)? {
+    scan_scope_candidates(conn, loc, prefix, true, |c| {
         let collides = match collision_by_size.get(&c.size) {
             Some(v) => *v,
             None => {
@@ -1431,7 +1431,7 @@ fn remote_pending(
             }
         };
         if !collides || !sized.insert(c.size) {
-            continue;
+            return Ok(());
         }
         let mut st = conn.prepare(REMOTE_SIZE_ROWS_SQL)?;
         let rows = st.query_map(params![c.size, loc], |r| {
@@ -1441,7 +1441,8 @@ fn remote_pending(
             let (path, size, mtime_ns, ino) = row?;
             out.entry(path).or_insert((size, mtime_ns, ino));
         }
-    }
+        Ok(())
+    })?;
     Ok(out
         .into_iter()
         .map(|(path, (size, mtime_ns, ino))| (path, size, mtime_ns, ino))
@@ -3105,7 +3106,7 @@ fn local_pending(
     let mut out = BTreeMap::new();
     let mut collision_sizes = HashSet::new();
     let mut collision_by_size = HashMap::new();
-    for c in scan_scope_candidates(conn, scan_loc, scan_prefix, false)? {
+    scan_scope_candidates(conn, scan_loc, scan_prefix, false, |c| {
         if c.racy {
             out.insert(
                 (scan_loc, c.path.clone()),
@@ -3133,7 +3134,8 @@ fn local_pending(
         if collides {
             collision_sizes.insert(c.size);
         }
-    }
+        Ok(())
+    })?;
     for size in collision_sizes {
         let mut st = conn.prepare(LOCAL_SIZE_ROWS_SQL)?;
         let rows = st.query_map([size], |r| {
