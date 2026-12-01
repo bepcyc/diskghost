@@ -6,11 +6,11 @@ use std::path::Path;
 use std::time::{Duration, SystemTime};
 
 use crate::apply::*;
-use crate::index::{is_racy, RACY_WINDOW_NS};
+use crate::index::{is_racy, scan_with, RACY_WINDOW_NS};
 use crate::plan::plan_with;
 use crate::policy::{Distinct, Policy};
 use crate::testkit::*;
-use crate::Progress;
+use crate::{Options, Progress};
 
 fn ino(p: &Path) -> u64 {
     use std::os::unix::fs::MetadataExt;
@@ -77,6 +77,13 @@ fn location_ino_stable(e: &Estate, name: &str) -> bool {
 
 fn unstable(e: &Estate, name: &str) {
     e.ino_unstable.lock().unwrap().insert(name.to_string());
+}
+
+fn scan_path(e: &Estate, root: &Path) -> crate::index::ScanSummary {
+    std::fs::create_dir_all(root).unwrap();
+    e.reads.lock().unwrap().clear();
+    e.with_probe(|p| scan_with(&e.idx, root, &Options::default(), &Progress::default(), p))
+        .unwrap()
 }
 
 #[test]
@@ -189,6 +196,163 @@ fn rows_indexed_with_inode_numbers_switch_without_rehashing() {
     assert_eq!(stored(&e, "U", "f.bin").0, 0);
     assert_eq!(e.row("U", "f.bin").2, sample);
     assert!(e.reads().is_empty());
+}
+
+#[test]
+fn a_tiny_scan_on_an_inode_unstable_volume_does_not_scan_the_backlog() {
+    use std::sync::atomic::{AtomicUsize, Ordering as AtomicOrdering};
+    use std::sync::Arc;
+
+    let mut e = Estate::new("rescan-unstable-large");
+    unstable(&e, "U");
+    let target = e.loc("U").join("target");
+    for i in 0..5usize {
+        let f = target.join(format!("f{i}"));
+        write(
+            &f,
+            format!("unique-target-{i}-{}", "x".repeat(i * 17)).as_bytes(),
+        );
+        set_mtime(&f, ago(600));
+    }
+    let first = scan_path(&e, &target);
+    assert_eq!((first.new, first.unchanged, first.changed), (5, 0, 0));
+    let loc: i64 = e
+        .idx
+        .conn
+        .query_row(
+            "SELECT id FROM locations WHERE uuid = ?1",
+            [Estate::uuid("U")],
+            |r| r.get(0),
+        )
+        .unwrap();
+    // Rows from an older/stable indexing generation: every one has a legacy
+    // nonzero inode. Their sizes collide with each other, but not with the
+    // five target files. Eagerly normalizing them used to inspect the whole
+    // location before the targeted scan could start.
+    let tx = e.idx.conn.unchecked_transaction().unwrap();
+    {
+        let mut ins = tx
+            .prepare(
+                "INSERT INTO files (location_id, path, size, mtime_ns, dev, ino, seen) \
+                 VALUES (?1, ?2, ?3, ?4, 0, ?5, 1)",
+            )
+            .unwrap();
+        for i in 0..50_000i64 {
+            ins.execute(rusqlite::params![
+                loc,
+                format!("zz-backlog/{i}"),
+                10_000 + (i % 100),
+                i + 1,
+                100_000 + i
+            ])
+            .unwrap();
+        }
+    }
+    tx.commit().unwrap();
+
+    let sqlite_ops = Arc::new(AtomicUsize::new(0));
+    let counted = sqlite_ops.clone();
+    e.idx
+        .conn
+        .progress_handler(
+            100,
+            Some(move || {
+                counted.fetch_add(1, AtomicOrdering::Relaxed);
+                false
+            }),
+        )
+        .unwrap();
+    let again = scan_path(&e, &target);
+    e.idx
+        .conn
+        .progress_handler(0, None::<fn() -> bool>)
+        .unwrap();
+    assert_eq!(
+        (again.seen, again.unchanged, again.new, again.changed),
+        (5, 5, 0, 0)
+    );
+    assert!(
+        e.reads().is_empty(),
+        "unique unchanged files: {:?}",
+        e.reads()
+    );
+    let ops = sqlite_ops.load(AtomicOrdering::Relaxed) * 100;
+    assert!(
+        ops < 20_000,
+        "inode-unstable targeted scan SQLite work must not scale with the 50k-row backlog: ~{ops} VM ops"
+    );
+    let legacy: i64 = e
+        .idx
+        .conn
+        .query_row(
+            "SELECT COUNT(*) FROM files WHERE location_id = ?1 \
+             AND path >= 'zz-backlog/' AND path < 'zz-backlog0' AND ino <> 0",
+            [loc],
+            |r| r.get(0),
+        )
+        .unwrap();
+    assert_eq!(legacy, 50_000, "unentered rows are not eagerly normalized");
+}
+
+#[test]
+fn legacy_inodes_on_an_inode_unstable_volume_do_not_block_collision_sampling() {
+    let e = Estate::new("rescan-unstable-legacy-collision");
+    let target = e.loc("U").join("target");
+    let inside = target.join("same.bin");
+    let outside = e.loc("U").join("outside.bin");
+    write(&inside, &content(3));
+    write(&outside, &content(3));
+    set_mtime(&inside, ago(600));
+    set_mtime(&outside, ago(600));
+
+    // Indexed while the volume was still believed to have stable inode
+    // numbers. The outside row is added in the same legacy shape by hand.
+    let first = scan_path(&e, &target);
+    assert_eq!((first.new, first.sampled), (1, 0));
+    assert_ne!(stored(&e, "U", "target/same.bin").0, 0);
+    let loc: i64 = e
+        .idx
+        .conn
+        .query_row(
+            "SELECT id FROM locations WHERE uuid = ?1",
+            [Estate::uuid("U")],
+            |r| r.get(0),
+        )
+        .unwrap();
+    let st = crate::index::stat_of(&std::fs::metadata(&outside).unwrap());
+    e.idx
+        .conn
+        .execute(
+            "INSERT INTO files (location_id, path, size, mtime_ns, dev, ino, seen) \
+             VALUES (?1, 'outside.bin', ?2, ?3, ?4, ?5, 1)",
+            rusqlite::params![
+                loc,
+                crate::index::to_sql(st.size),
+                crate::index::to_sql(st.mtime_ns),
+                crate::index::to_sql(st.dev),
+                crate::index::to_sql(st.ino)
+            ],
+        )
+        .unwrap();
+    assert_ne!(stored(&e, "U", "outside.bin").0, 0);
+
+    unstable(&e, "U");
+    let again = scan_path(&e, &target);
+    assert_eq!((again.unchanged, again.changed), (1, 0), "{again:?}");
+    assert!(
+        e.reads().contains(&inside),
+        "target sampled: {:?}",
+        e.reads()
+    );
+    assert!(
+        e.reads().contains(&outside),
+        "collision counterpart sampled: {:?}",
+        e.reads()
+    );
+    assert!(e.row("U", "target/same.bin").2.is_some());
+    assert!(e.row("U", "outside.bin").2.is_some());
+    assert_eq!(stored(&e, "U", "target/same.bin").0, 0);
+    assert_eq!(stored(&e, "U", "outside.bin").0, 0);
 }
 
 #[test]

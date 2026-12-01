@@ -1503,16 +1503,10 @@ pub(crate) fn scan_with(
             |r| r.get(0),
         )
         .map_err(db_err)?;
-    // Inode numbers that do not survive a remount are not stored: rows
-    // indexed before (or by an older build) lose theirs here once, so the
-    // comparison below is (size, mtime) without resetting every hash.
-    if !vol.ino_stable {
-        tx.execute(
-            "UPDATE files SET ino = 0 WHERE location_id = ?1 AND ino <> 0",
-            [loc],
-        )
-        .map_err(db_err)?;
-    }
+    // Inode numbers that do not survive a remount are ignored, not eagerly
+    // normalized across the whole location: that UPDATE would inspect every
+    // row of a large exFAT/FAT location before even a tiny targeted scan.
+    // Rows encountered or read below are normalized opportunistically instead.
     // Racy rows of this scan are judged against its start.
     let start_ns = now_ns();
     // The folder given, so `apply` can quarantine inside it.
@@ -1571,7 +1565,7 @@ pub(crate) fn scan_with(
             .map_err(db_err)?;
         let mut touch = tx
             .prepare_cached(
-                "UPDATE files SET seen = ?3, dev = ?4, racy = ?5, ctime_ns = ?6 \
+                "UPDATE files SET seen = ?3, dev = ?4, racy = ?5, ctime_ns = ?6, ino = ?7 \
                  WHERE location_id = ?1 AND path = ?2",
             )
             .map_err(db_err)?;
@@ -1646,13 +1640,17 @@ pub(crate) fn scan_with(
                     insert.execute(params![loc, rel, size, mtime, dev, ino, gen, racy, ctime])?;
                     sum.new += 1;
                 }
-                Some((s, m, i, false, _)) if (s, m, i) == (size, mtime, ino) => {
-                    touch.execute(params![loc, rel, gen, dev, racy, ctime])?;
+                Some((s, m, i, false, _))
+                    if (s, m, if ino_stable { i } else { 0 }) == (size, mtime, ino) =>
+                {
+                    touch.execute(params![loc, rel, gen, dev, racy, ctime, ino])?;
                     sum.unchanged += 1;
                 }
                 // Same stat, but recorded too close to its scan: content may
                 // have changed within that timestamp tick. Read it again.
-                Some((s, m, i, true, before)) if (s, m, i) == (size, mtime, ino) => {
+                Some((s, m, i, true, before))
+                    if (s, m, if ino_stable { i } else { 0 }) == (size, mtime, ino) =>
+                {
                     reset.execute(params![loc, rel, size, mtime, dev, ino, gen, racy, ctime])?;
                     sum.racy_rechecked += 1;
                     if let Some(b) = before {
@@ -3204,7 +3202,8 @@ fn sample_collisions(
             // Still the file the row describes? Otherwise leave it NULL.
             let st = stat_of(&std::fs::metadata(&p.abs).ok()?);
             let ino = if p.ino_stable { to_sql(st.ino) } else { 0 };
-            if (to_sql(st.size), to_sql(st.mtime_ns), ino) != (p.size, p.mtime_ns, p.ino) {
+            let stored_ino = if p.ino_stable { p.ino } else { 0 };
+            if (to_sql(st.size), to_sql(st.mtime_ns), ino) != (p.size, p.mtime_ns, stored_ino) {
                 return None;
             }
             (probe.on_read)(&p.abs);
@@ -3223,9 +3222,10 @@ fn sample_collisions(
         // have reset it meanwhile).
         let mut set = tx
             .prepare_cached(
-                "UPDATE files SET sample = ?3, full = COALESCE(?4, full) \
+                "UPDATE files SET sample = ?3, full = COALESCE(?4, full), \
+                 ino = CASE WHEN ?8 = 0 THEN 0 ELSE ino END \
                  WHERE location_id = ?1 AND path = ?2 AND size = ?5 AND mtime_ns = ?6 \
-                 AND ino = ?7",
+                 AND ((?8 = 1 AND ino = ?7) OR ?8 = 0)",
             )
             .map_err(db_err)?;
         for (p, s) in &read {
@@ -3237,7 +3237,8 @@ fn sample_collisions(
                     s.full.as_ref().map(|f| &f[..]),
                     p.size,
                     p.mtime_ns,
-                    p.ino
+                    p.ino,
+                    p.ino_stable
                 ])
                 .map_err(db_err)? as u64;
         }

@@ -4,6 +4,35 @@ User-visible changes, schema migrations, upgrade impact, and verification
 evidence for each release. Keep entries concise and write them in the same
 change set as the code they describe.
 
+## [0.15.13] - 2026-12-01
+
+### Fixed
+
+- Targeted scans on exFAT/FAT locations no longer start by running a
+  location-wide legacy inode normalization. That unindexed `UPDATE` could
+  still inspect every row of a large location before a five-file scan.
+- Legacy nonzero inode values on inode-unstable filesystems are ignored for
+  `(size, mtime)` comparisons and normalized only for rows actually scanned
+  or read. Collision counterparts outside the scan root keep their duplicate
+  evidence and can still be sampled.
+
+### Schema and upgrade impact
+
+- No schema migration: the index remains schema v9 and opens in place.
+- Rows of inode-unstable filesystems may retain legacy nonzero inode values
+  until those rows are scanned or sampled; all current comparisons treat them
+  as inode `0` on such filesystems.
+
+### Verification
+
+- New regression coverage forces `Volume::ino_stable = false`, inserts a
+  50k-row legacy-inode backlog outside a five-file scan root, and counts
+  SQLite VM work during the unchanged rescan.
+- New collision coverage proves legacy nonzero inodes do not prevent sampling
+  either the scanned file or its outside collision counterpart.
+- Workspace tests: 338 passed, 0 failed, 2 ignored; GUI JS tests: 51 passed;
+  clippy `-D warnings` and `cargo fmt --check` passed.
+
 ## [0.15.12] - 2026-12-01
 
 ### Fixed
