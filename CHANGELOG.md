@@ -1,0 +1,34 @@
+# Changelog
+
+User-visible changes, schema migrations, upgrade impact, and verification
+evidence for each release. Keep entries concise and write them in the same
+change set as the code they describe.
+
+## [0.15.12] - 2026-12-01
+
+### Fixed
+
+- Targeted scans inside large indexed locations now plan pending digest work
+  from the scan root's `(location_id, path)` primary-key range instead of
+  materializing duplicate sizes across the whole index. Collision checks use
+  bounded `files_size` probes, while same-size collision counterparts in other
+  folders or locations are still sampled when content evidence is required.
+- Vanished-row cleanup is scoped to the same primary-key range, so scanning a
+  five-file directory no longer walks every indexed row of its filesystem.
+
+### Schema and upgrade impact
+
+- No schema migration: the index remains schema v9 and opens in place.
+- The implementation deliberately does not add a partial pending-digest
+  index: indexed files can legitimately have no digest yet, so such an index can
+  duplicate a substantial fraction of an already large database.
+- Unchanged file content is not re-read or re-hashed; collision counterpart
+  rows are read only when their digest is still missing.
+
+### Verification
+
+- Synthetic 300k-row benchmark: identical
+  20 collision rows; pending planning 0.327881 s → 0.000274 s (1195.7×),
+  vanished-row planning 0.090277 s → 0.000021 s (4222.4×).
+- Regression tests count SQLite VM work for five-file local and remote scans
+  with a 50k-row indexed backlog outside the scan root.

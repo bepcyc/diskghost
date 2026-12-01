@@ -26,6 +26,7 @@ libc = "0.2"
 
 [dev-dependencies]
 criterion = "0.5"
+rusqlite = { version = "0.42", features = ["bundled", "hooks"] }
 
 [[bench]]
 name = "scan"

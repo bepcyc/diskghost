@@ -82,7 +82,7 @@
 //! renamed or written here. Later milestones that act on duplicates
 //! quarantine — they never unlink.
 
-use std::collections::HashMap;
+use std::collections::{BTreeMap, HashMap, HashSet};
 use std::io;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::Ordering;
@@ -96,7 +96,7 @@ use crate::walk::{walk, MountEntry};
 use crate::{phase, Options, Progress};
 
 /// Schema version this build reads and writes.
-const SCHEMA_VERSION: i64 = 9;
+pub(crate) const SCHEMA_VERSION: i64 = 9;
 
 /// Version 0 → 1. Each later migration is one more entry; never edit one
 /// that has shipped.
@@ -226,6 +226,103 @@ pub(crate) const RACY_WINDOW_NS: u64 = 2_000_000_000;
 /// `start_ns`, is racy (also: an mtime in the future).
 pub(crate) fn is_racy(mtime_ns: u64, start_ns: u64) -> bool {
     mtime_ns >= start_ns.saturating_sub(RACY_WINDOW_NS)
+}
+
+/// One indexed row that may still need content work.
+#[derive(Debug)]
+struct Candidate {
+    path: String,
+    size: i64,
+    mtime_ns: i64,
+    ino: i64,
+    racy: bool,
+}
+
+/// Rows of the scan target itself that still lack a digest. A non-empty
+/// `prefix` is a directory relative to the location root, so its files are
+/// one contiguous range of the `(location_id, path)` primary key:
+/// `prefix/…` sorts before `prefix0` because `/` is the byte before `0`.
+/// This is what keeps a tiny scan inside a huge location tiny.
+fn scan_scope_candidates(
+    conn: &Connection,
+    loc: i64,
+    prefix: &str,
+    remote: bool,
+) -> rusqlite::Result<Vec<Candidate>> {
+    let digest = if remote {
+        "full IS NULL AND sample IS NULL"
+    } else {
+        "sample IS NULL"
+    };
+    let mut out = Vec::new();
+    if prefix.is_empty() {
+        let sql = format!(
+            "SELECT path, size, mtime_ns, ino, racy FROM files \
+             WHERE location_id = ?1 AND {digest} AND size > 0 ORDER BY path"
+        );
+        let mut st = conn.prepare(&sql)?;
+        let rows = st.query_map([loc], candidate)?;
+        for row in rows {
+            out.push(row?);
+        }
+    } else {
+        let sql = format!(
+            "SELECT path, size, mtime_ns, ino, racy FROM files \
+             WHERE location_id = ?1 AND {digest} AND size > 0 \
+             AND path >= ?2 AND path < ?3 ORDER BY path"
+        );
+        let lower = format!("{prefix}/");
+        let upper = format!("{prefix}0");
+        let mut st = conn.prepare(&sql)?;
+        let rows = st.query_map(params![loc, lower, upper], candidate)?;
+        for row in rows {
+            out.push(row?);
+        }
+    }
+    Ok(out)
+}
+
+fn candidate(r: &rusqlite::Row<'_>) -> rusqlite::Result<Candidate> {
+    Ok(Candidate {
+        path: r.get(0)?,
+        size: r.get(1)?,
+        mtime_ns: r.get(2)?,
+        ino: r.get(3)?,
+        racy: r.get(4)?,
+    })
+}
+
+/// Whether another indexed row anywhere has `size`. The secondary
+/// `files_size` index of a WITHOUT ROWID table carries the primary key, so
+/// this is a covering probe of one size, never a global duplicate-size scan.
+const SIZE_COLLISION_SQL: &str = "SELECT EXISTS(\
+    SELECT 1 FROM files x INDEXED BY files_size \
+    WHERE x.size = ?1 AND (x.location_id <> ?2 OR x.path <> ?3) LIMIT 1\
+)";
+
+/// Local rows of one exact size that still need a sample. The size lookup is
+/// the bounded global duplicate probe: rows of other sizes are never visited,
+/// while same-size rows outside the scan root are exactly the collision
+/// counterparts that may need content evidence.
+const LOCAL_SIZE_ROWS_SQL: &str = concat!(
+    "SELECT l.id, l.uuid, l.root, l.ino_stable, f.path, f.size, f.mtime_ns, f.ino ",
+    "FROM files f INDEXED BY files_size ",
+    "JOIN locations l ON l.id = f.location_id ",
+    "WHERE f.size = ?1 AND f.sample IS NULL ",
+    "AND l.host NOT LIKE 'ssh://%' AND l.host NOT LIKE 'adb://%' "
+);
+
+/// Same-location remote rows of one exact size that still need a host-side
+/// digest. `files_size` covers `(size, location_id, path)` in this WITHOUT
+/// ROWID table, so rows of other sizes and other locations are never visited.
+const REMOTE_SIZE_ROWS_SQL: &str = concat!(
+    "SELECT path, size, mtime_ns, ino FROM files INDEXED BY files_size ",
+    "WHERE size = ?1 AND location_id = ?2 ",
+    "AND full IS NULL AND sample IS NULL"
+);
+
+fn size_collides(conn: &Connection, loc: i64, path: &str, size: i64) -> rusqlite::Result<bool> {
+    conn.query_row(SIZE_COLLISION_SQL, params![size, loc, path], |r| r.get(0))
 }
 
 /// Now, in nanoseconds since the Unix epoch.
@@ -1271,23 +1368,11 @@ pub(crate) fn remote_scan_with(
         return Ok(sum);
     }
 
-    // Hash, on the host, every file of this location whose size collides
-    // with another indexed file and that has no digest yet.
-    let pending: Vec<(String, i64, i64, i64)> = {
-        let mut st = idx
-            .conn
-            .prepare(
-                "SELECT path, size, mtime_ns, ino FROM files \
-                 WHERE location_id = ?1 AND full IS NULL AND sample IS NULL AND size > 0 AND size IN \
-                   (SELECT size FROM files WHERE size > 0 GROUP BY size HAVING COUNT(*) > 1) \
-                 ORDER BY path",
-            )
-            .map_err(db_err)?;
-        let rows = st
-            .query_map([loc], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?)))
-            .map_err(db_err)?;
-        rows.collect::<Result<_, _>>().map_err(db_err)?
-    };
+    // Hash, on the host, the scan target's undigested collision rows. Rows
+    // elsewhere in this remote location join only when they share one of
+    // those sizes: a scan of one folder never plans the location's whole
+    // pending backlog.
+    let pending = remote_pending(&idx.conn, loc, &prefix).map_err(db_err)?;
     let abs: Vec<String> = pending
         .iter()
         .map(|(p, ..)| crate::remote::join_remote(&base, p))
@@ -1321,6 +1406,46 @@ pub(crate) fn remote_scan_with(
     tx.commit().map_err(db_err)?;
     sum.hashed = Some(hashed);
     Ok(sum)
+}
+
+/// Remote rows that genuinely belong to this scan: undigested rows of the
+/// scanned folder whose size collides somewhere, plus same-location rows of
+/// those sizes (the other half of the collision). The first lookup of each
+/// size is a bounded `files_size` probe, so a tiny scan never plans the whole
+/// remote filesystem or the whole global index.
+fn remote_pending(
+    conn: &Connection,
+    loc: i64,
+    prefix: &str,
+) -> rusqlite::Result<Vec<(String, i64, i64, i64)>> {
+    let mut out = BTreeMap::new();
+    let mut sized = HashSet::new();
+    let mut collision_by_size = HashMap::new();
+    for c in scan_scope_candidates(conn, loc, prefix, true)? {
+        let collides = match collision_by_size.get(&c.size) {
+            Some(v) => *v,
+            None => {
+                let v = size_collides(conn, loc, &c.path, c.size)?;
+                collision_by_size.insert(c.size, v);
+                v
+            }
+        };
+        if !collides || !sized.insert(c.size) {
+            continue;
+        }
+        let mut st = conn.prepare(REMOTE_SIZE_ROWS_SQL)?;
+        let rows = st.query_map(params![c.size, loc], |r| {
+            Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?))
+        })?;
+        for row in rows {
+            let (path, size, mtime_ns, ino) = row?;
+            out.entry(path).or_insert((size, mtime_ns, ino));
+        }
+    }
+    Ok(out
+        .into_iter()
+        .map(|(path, (size, mtime_ns, ino))| (path, size, mtime_ns, ino))
+        .collect())
 }
 
 /// [`index_scan`] asking `probe` instead of the machine.
@@ -1651,7 +1776,7 @@ pub(crate) fn scan_with(
     tx.commit().map_err(db_err)?;
 
     if !progress.cancelled() {
-        sum.sampled = sample_collisions(idx, progress, probe)?;
+        sum.sampled = sample_collisions(idx, progress, probe, loc, &prefix)?;
         let mut now = idx
             .conn
             .prepare_cached(
@@ -2912,19 +3037,45 @@ fn drop_vanished(
             add.execute([b])?;
         }
     }
-    // Prefix match by `substr`, not LIKE: `_` and `%` occur in file names.
-    conn.execute(
-        "DELETE FROM files WHERE location_id = ?1 AND seen <> ?2 \
-         AND (?3 = '' OR path = ?3 OR substr(path, 1, length(?3) + 1) = ?3 || '/') \
-         AND NOT EXISTS (SELECT 1 FROM temp.bound b WHERE files.path = b.p \
-                         OR substr(files.path, 1, length(b.p) + 1) = b.p || '/')",
-        params![loc, gen, prefix],
-    )
+    // A non-empty scan root is one contiguous range of the `(location_id,
+    // path)` primary key: its descendants start with `prefix/` and sort
+    // before `prefix0` because `/` is the byte before `0`. Using that range
+    // is what keeps vanish-cleanup of five files inside a huge filesystem
+    // proportional to those five files. The equality form is unnecessary:
+    // the scan root itself is a directory, never a file row.
+    if prefix.is_empty() {
+        // Prefix match by `substr`, not LIKE: `_` and `%` occur in file names.
+        conn.execute(
+            "DELETE FROM files WHERE location_id = ?1 AND seen <> ?2 \
+             AND NOT EXISTS (SELECT 1 FROM temp.bound b WHERE files.path = b.p \
+                             OR substr(files.path, 1, length(b.p) + 1) = b.p || '/')",
+            params![loc, gen],
+        )
+    } else {
+        // If this directory replaced what used to be a file, that stale row
+        // is exactly `prefix`; descendants are the primary-key range below.
+        let exact = conn.execute(
+            "DELETE FROM files WHERE location_id = ?1 AND seen <> ?2 AND path = ?3",
+            params![loc, gen, prefix],
+        )?;
+        let lower = format!("{prefix}/");
+        let upper = format!("{prefix}0");
+        let range = conn.execute(
+            "DELETE FROM files WHERE location_id = ?1 AND seen <> ?2 \
+             AND path >= ?3 AND path < ?4 \
+             AND NOT EXISTS (SELECT 1 FROM temp.bound b WHERE files.path = b.p \
+                             OR substr(files.path, 1, length(b.p) + 1) = b.p || '/')",
+            params![loc, gen, lower, upper],
+        )?;
+        Ok(exact + range)
+    }
 }
 
 /// A row whose content has to be sampled.
 struct Pending {
     location_id: i64,
+    uuid: String,
+    root: PathBuf,
     path: String,
     abs: PathBuf,
     size: i64,
@@ -2934,62 +3085,106 @@ struct Pending {
     ino_stable: bool,
 }
 
+/// Local rows this scan must sample. The trigger set is only the scanned
+/// folder's undigested rows. A collision size found there is then looked up
+/// exactly once through `files_size`, so same-size rows outside the folder
+/// (including other locations) are still sampled without touching unrelated
+/// rows. Racy rows of the scan target are added even when their size is
+/// unique: their sample is the evidence the next scan trusts.
+fn local_pending(
+    conn: &Connection,
+    scan_loc: i64,
+    scan_prefix: &str,
+) -> rusqlite::Result<Vec<Pending>> {
+    let (scan_uuid, scan_root, scan_ino_stable): (String, String, bool) = conn.query_row(
+        "SELECT uuid, root, ino_stable FROM locations WHERE id = ?1",
+        [scan_loc],
+        |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
+    )?;
+    let scan_root = PathBuf::from(scan_root);
+    let mut out = BTreeMap::new();
+    let mut collision_sizes = HashSet::new();
+    let mut collision_by_size = HashMap::new();
+    for c in scan_scope_candidates(conn, scan_loc, scan_prefix, false)? {
+        if c.racy {
+            out.insert(
+                (scan_loc, c.path.clone()),
+                Pending {
+                    location_id: scan_loc,
+                    uuid: scan_uuid.clone(),
+                    root: scan_root.clone(),
+                    abs: scan_root.join(&c.path),
+                    path: c.path.clone(),
+                    size: c.size,
+                    mtime_ns: c.mtime_ns,
+                    ino: c.ino,
+                    ino_stable: scan_ino_stable,
+                },
+            );
+        }
+        let collides = match collision_by_size.get(&c.size) {
+            Some(v) => *v,
+            None => {
+                let v = size_collides(conn, scan_loc, &c.path, c.size)?;
+                collision_by_size.insert(c.size, v);
+                v
+            }
+        };
+        if collides {
+            collision_sizes.insert(c.size);
+        }
+    }
+    for size in collision_sizes {
+        let mut st = conn.prepare(LOCAL_SIZE_ROWS_SQL)?;
+        let rows = st.query_map([size], |r| {
+            let location_id = r.get::<_, i64>(0)?;
+            let uuid = r.get::<_, String>(1)?;
+            let root = PathBuf::from(r.get::<_, String>(2)?);
+            let ino_stable = r.get::<_, bool>(3)?;
+            let path = r.get::<_, String>(4)?;
+            Ok(Pending {
+                location_id,
+                uuid,
+                abs: root.join(&path),
+                root,
+                path,
+                size: r.get(5)?,
+                mtime_ns: r.get(6)?,
+                ino: r.get(7)?,
+                ino_stable,
+            })
+        })?;
+        for row in rows {
+            let p = row?;
+            out.insert((p.location_id, p.path.clone()), p);
+        }
+    }
+    Ok(out.into_values().collect())
+}
+
 /// Read the two ends of every indexed file that has no sample yet and whose
 /// size collides with another indexed file (same size = potential copy) or
 /// that is racy (its sample is what the next scan judges it by), on every
 /// location that is online now. Each file is re-`stat`ed first and
 /// only read while it still matches its row; anything else waits for the
 /// next scan of its volume. Returns how many files were sampled.
-fn sample_collisions(idx: &Index, progress: &Progress, probe: &Probe) -> io::Result<u64> {
-    let mut pending = Vec::new();
-    {
-        let mut st = idx
-            .conn
-            .prepare(
-                "SELECT l.id, l.uuid, l.root, f.path, f.size, f.mtime_ns, f.ino, l.ino_stable \
-                 FROM files f JOIN locations l ON l.id = f.location_id \
-                 WHERE l.host NOT LIKE 'ssh://%' AND l.host NOT LIKE 'adb://%' \
-                   AND f.sample IS NULL AND f.size > 0 AND (f.racy = 1 OR f.size IN \
-                   (SELECT size FROM files WHERE size > 0 GROUP BY size HAVING COUNT(*) > 1)) \
-                 ORDER BY l.id, f.path",
-            )
-            .map_err(db_err)?;
-        let rows = st
-            .query_map([], |r| {
-                Ok((
-                    r.get::<_, i64>(0)?,
-                    r.get::<_, String>(1)?,
-                    r.get::<_, String>(2)?,
-                    r.get::<_, String>(3)?,
-                    r.get::<_, i64>(4)?,
-                    r.get::<_, i64>(5)?,
-                    r.get::<_, i64>(6)?,
-                    r.get::<_, bool>(7)?,
-                ))
-            })
-            .map_err(db_err)?;
-        let mut online: HashMap<i64, bool> = HashMap::new();
-        for row in rows {
-            let (location_id, uuid, root, path, size, mtime_ns, ino, ino_stable) =
-                row.map_err(db_err)?;
-            let root = PathBuf::from(root);
-            if !*online
-                .entry(location_id)
-                .or_insert_with(|| (probe.online)(&root, &uuid))
-            {
-                continue; // an offline volume keeps its NULLs until it is back
-            }
-            pending.push(Pending {
-                location_id,
-                abs: root.join(&path),
-                path,
-                size,
-                mtime_ns,
-                ino,
-                ino_stable,
-            });
-        }
-    }
+fn sample_collisions(
+    idx: &Index,
+    progress: &Progress,
+    probe: &Probe,
+    scan_loc: i64,
+    scan_prefix: &str,
+) -> io::Result<u64> {
+    let pending = local_pending(&idx.conn, scan_loc, scan_prefix).map_err(db_err)?;
+    let mut online: HashMap<i64, bool> = HashMap::new();
+    let pending: Vec<Pending> = pending
+        .into_iter()
+        .filter(|p| {
+            *online
+                .entry(p.location_id)
+                .or_insert_with(|| (probe.online)(&p.root, &p.uuid))
+        })
+        .collect();
     if pending.is_empty() {
         return Ok(0);
     }
@@ -3357,6 +3552,118 @@ mod tests {
         c.pragma_update(None, "user_version", 99).unwrap();
         drop(c);
         assert!(Index::open(&d.join("db/index.db")).is_err());
+    }
+
+    #[test]
+    fn pending_queries_use_scoped_primary_keys_and_exact_size_indexes() {
+        let d = tmpdir("pending-plan");
+        let idx = open_db(&d);
+        let scoped = "SELECT path, size, mtime_ns, ino, racy FROM files \
+             WHERE location_id = ?1 AND sample IS NULL AND size > 0 \
+             AND path >= ?2 AND path < ?3 ORDER BY path";
+        for (sql, args, want, forbidden) in [
+            (
+                scoped,
+                vec!["1", "a/", "a0"],
+                "SEARCH files USING PRIMARY KEY (location_id=? AND path>? AND path<?)",
+                "SCAN files",
+            ),
+            (
+                SIZE_COLLISION_SQL,
+                vec!["1", "1", "x"],
+                "SEARCH x USING COVERING INDEX files_size (size=?)",
+                "SCAN x",
+            ),
+            (
+                LOCAL_SIZE_ROWS_SQL,
+                vec!["1"],
+                "SEARCH f USING INDEX files_size (size=?)",
+                "SCAN f",
+            ),
+            (
+                REMOTE_SIZE_ROWS_SQL,
+                vec!["1", "1"],
+                "SEARCH files USING INDEX files_size (size=?",
+                "SCAN files",
+            ),
+        ] {
+            let explain = format!("EXPLAIN QUERY PLAN {sql}");
+            let mut st = idx.conn.prepare(&explain).unwrap();
+            let rows = st
+                .query_map(rusqlite::params_from_iter(args), |r| r.get::<_, String>(3))
+                .unwrap()
+                .collect::<Result<Vec<_>, _>>()
+                .unwrap();
+            assert!(
+                rows.iter().any(|r| r.contains(want)),
+                "{want} missing from plan: {rows:?}"
+            );
+            assert!(
+                !rows.iter().any(|r| r.contains(forbidden)),
+                "{forbidden} must not appear in plan: {rows:?}"
+            );
+            assert!(
+                !rows.iter().any(|r| r.contains("LIST SUBQUERY")),
+                "duplicate sizes must not be materialized wholesale: {rows:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn collision_lookup_remains_global_across_locations() {
+        let d = tmpdir("global-collision");
+        let root_a = d.join("a");
+        let root_b = d.join("b");
+        std::fs::create_dir_all(&root_a).unwrap();
+        std::fs::create_dir_all(&root_b).unwrap();
+        std::fs::write(root_a.join("same.bin"), [7u8; 128]).unwrap();
+        std::fs::create_dir_all(root_b.join("scan")).unwrap();
+        std::fs::write(root_b.join("scan/same.bin"), [7u8; 128]).unwrap();
+        let idx = open_db(&d);
+        for (id, root, rel) in [(1, &root_a, "same.bin"), (2, &root_b, "scan/same.bin")] {
+            idx.conn
+                .execute(
+                    "INSERT INTO locations (id, uuid, root, online, last_seen) \
+                     VALUES (?1, ?2, ?3, 1, 1)",
+                    params![id, format!("vol-{id}"), root.to_string_lossy()],
+                )
+                .unwrap();
+            let meta = std::fs::metadata(root.join(rel)).unwrap();
+            let st = stat_of(&meta);
+            idx.conn
+                .execute(
+                    "INSERT INTO files (location_id, path, size, mtime_ns, dev, ino, seen) \
+                     VALUES (?1, ?2, ?3, ?4, ?5, ?6, 1)",
+                    params![
+                        id,
+                        rel,
+                        to_sql(st.size),
+                        to_sql(st.mtime_ns),
+                        to_sql(st.dev),
+                        to_sql(st.ino)
+                    ],
+                )
+                .unwrap();
+        }
+        let online = |_: &Path, _: &str| true;
+        let probe = Probe {
+            online: &online,
+            ..Probe::REAL
+        };
+        let n = sample_collisions(&idx, &Progress::default(), &probe, 2, "scan").unwrap();
+        assert_eq!(
+            n, 2,
+            "same-size rows in different locations both sample, even outside the scan folder"
+        );
+        let sampled: i64 = idx
+            .conn
+            .query_row(
+                "SELECT COUNT(*) FROM files WHERE sample IS NOT NULL",
+                [],
+                |r| r.get(0),
+            )
+            .unwrap();
+        assert_eq!(sampled, 2);
     }
 
     // ---- scanning -------------------------------------------------------
@@ -3863,6 +4170,117 @@ mod tests {
                 assert_eq!(hashes(&idx, &t.join(f)), Some((None, None)), "{f}");
             }
         }
+        #[test]
+        fn a_scan_root_range_drops_its_stale_file_row_but_not_prefix_siblings() {
+            let d = tmpdir("root-range");
+            let root = d.join("root");
+            let target = root.join("target");
+            write(&target, b"file");
+            write(&root.join("target0/keep"), b"sibling");
+            let idx = open_db(&d);
+            scan(&idx, &root);
+            assert!(hashes(&idx, &target).is_some());
+            assert!(hashes(&idx, &root.join("target0/keep")).is_some());
+
+            std::fs::remove_file(&target).unwrap();
+            std::fs::create_dir(&target).unwrap();
+            write(&target.join("child"), b"child");
+            let (s, _) = scan(&idx, &target);
+            assert_eq!((s.new, s.vanished), (1, 1));
+            assert!(
+                hashes(&idx, &target).is_none(),
+                "the file row exactly at the now-directory scan root is stale"
+            );
+            assert!(hashes(&idx, &target.join("child")).is_some());
+            assert!(
+                hashes(&idx, &root.join("target0/keep")).is_some(),
+                "a sibling sharing the scan-root string prefix is outside the range"
+            );
+        }
+
+        #[test]
+        fn a_tiny_scan_in_a_large_location_does_not_scan_the_backlog() {
+            use std::sync::atomic::{AtomicUsize, Ordering as AtomicOrdering};
+            use std::sync::Arc;
+
+            let d = tmpdir("large-location");
+            let t = d.join("target");
+            for i in 0..5 {
+                write(
+                    &t.join(format!("f{i}")),
+                    format!("unique-target-{i}-{}", "x".repeat(i)).as_bytes(),
+                );
+            }
+            age(&t, &["f0", "f1", "f2", "f3", "f4"]);
+            let mut idx = open_db(&d);
+            let (first, first_reads) = scan(&idx, &t);
+            assert_eq!((first.new, first.sampled), (5, 0));
+            assert!(first_reads.is_empty(), "unique sizes are not read");
+            let loc: i64 = idx
+                .conn
+                .query_row(
+                    "SELECT id FROM locations WHERE uuid = ?1",
+                    [&first.uuid],
+                    |r| r.get(0),
+                )
+                .unwrap();
+            // A large backlog in the same location, outside the scan root:
+            // undigested rows whose sizes collide with each other. The old
+            // pending query enumerated all of them on every scan of `target`.
+            let tx = idx.conn.unchecked_transaction().unwrap();
+            {
+                let mut ins = tx
+                    .prepare(
+                        "INSERT INTO files (location_id, path, size, mtime_ns, dev, ino, seen) \
+                         VALUES (?1, ?2, ?3, 1, 0, ?4, 1)",
+                    )
+                    .unwrap();
+                for i in 0..50_000i64 {
+                    ins.execute(params![
+                        loc,
+                        format!("zz-backlog/{i}"),
+                        10_000 + (i % 100),
+                        i + 1
+                    ])
+                    .unwrap();
+                }
+            }
+            tx.commit().unwrap();
+
+            let sqlite_ops = Arc::new(AtomicUsize::new(0));
+            let counted = sqlite_ops.clone();
+            idx.conn
+                .progress_handler(
+                    100,
+                    Some(move || {
+                        counted.fetch_add(1, AtomicOrdering::Relaxed);
+                        false
+                    }),
+                )
+                .unwrap();
+            let (again, reads) = scan(&idx, &t);
+            idx.conn.progress_handler(0, None::<fn() -> bool>).unwrap();
+            assert_eq!(
+                (again.seen, again.unchanged, again.new, again.changed),
+                (5, 5, 0, 0)
+            );
+            assert!(reads.is_empty(), "unique unchanged files: {reads:?}");
+            let ops = sqlite_ops.load(AtomicOrdering::Relaxed) * 100;
+            assert!(
+                ops < 20_000,
+                "targeted scan SQLite work must not scale with the 50k-row backlog: ~{ops} VM ops"
+            );
+            let backlog: i64 = idx
+                .conn
+                .query_row(
+                    "SELECT COUNT(*) FROM files WHERE path >= 'zz-backlog/' AND path < 'zz-backlog0'",
+                    [],
+                    |r| r.get(0),
+                )
+                .unwrap();
+            assert_eq!(backlog, 50_000, "outside rows are not vanish-cleaned");
+        }
+
         #[test]
         fn an_unchanged_file_is_never_read_again() {
             let d = tmpdir("unchanged");

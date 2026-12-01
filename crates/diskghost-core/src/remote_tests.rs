@@ -513,7 +513,7 @@ fn schema_4_adds_the_digest_algorithm_and_migrates_v3_rows() {
         .conn
         .query_row("PRAGMA user_version", [], |r| r.get(0))
         .unwrap();
-    assert_eq!(v, 9);
+    assert_eq!(v, crate::index::SCHEMA_VERSION);
     let rows = remote_rows(&e, &Estate::uuid("A"));
     assert_eq!(rows[0].3, "blake3", "default for local rows");
     // An md5 digest is 16 bytes; blake3 must stay 32.
@@ -864,6 +864,92 @@ fn two_folders_of_one_remote_filesystem_share_one_location_like_a_volume() {
     let paths: Vec<&str> = rows.iter().map(|r| r.0.as_str()).collect();
     assert_eq!(paths, ["b/y"], "b's rows stay");
     assert_eq!(scan_roots_of(&e, uuid), ["a", "b"]);
+}
+
+#[test]
+fn a_tiny_remote_scan_in_a_large_location_does_not_scan_the_backlog() {
+    use std::sync::atomic::{AtomicUsize, Ordering as AtomicOrdering};
+    use std::sync::Arc;
+
+    let mut e = Estate::new("remote-large-location");
+    let h = FakeHost::linux().with_mount(Some("/storage"));
+    for i in 0..5 {
+        h.put(&format!("/storage/target/f{i}"), &vec![b'x'; 100 + i], T0);
+    }
+    let url = "ssh://dg-test//storage/target";
+    let first = e.add_remote(url, &h).unwrap();
+    assert_eq!((first.new, first.hashed), (5, Some(0)));
+    let loc: i64 = e
+        .idx
+        .conn
+        .query_row(
+            "SELECT id FROM locations WHERE uuid = ?1",
+            [first.uuid.as_str()],
+            |r| r.get(0),
+        )
+        .unwrap();
+    let tx = e.idx.conn.unchecked_transaction().unwrap();
+    {
+        let mut ins = tx
+            .prepare(
+                "INSERT INTO files (location_id, path, size, mtime_ns, dev, ino, seen) \
+                 VALUES (?1, ?2, ?3, 1, 0, ?4, 1)",
+            )
+            .unwrap();
+        for i in 0..50_000i64 {
+            ins.execute(rusqlite::params![
+                loc,
+                format!("backlog/{i}"),
+                10_000 + (i % 100),
+                i + 1
+            ])
+            .unwrap();
+        }
+    }
+    tx.commit().unwrap();
+
+    let sqlite_ops = Arc::new(AtomicUsize::new(0));
+    let counted = sqlite_ops.clone();
+    e.idx
+        .conn
+        .progress_handler(
+            100,
+            Some(move || {
+                counted.fetch_add(1, AtomicOrdering::Relaxed);
+                false
+            }),
+        )
+        .unwrap();
+    let again = e.add_remote(url, &h).unwrap();
+    e.idx
+        .conn
+        .progress_handler(0, None::<fn() -> bool>)
+        .unwrap();
+    assert_eq!(
+        (
+            again.seen,
+            again.unchanged,
+            again.new,
+            again.changed,
+            again.hashed
+        ),
+        (5, 5, 0, 0, Some(0))
+    );
+    let ops = sqlite_ops.load(AtomicOrdering::Relaxed) * 100;
+    assert!(
+        ops < 20_000,
+        "targeted remote scan SQLite work must not scale with the 50k-row backlog: ~{ops} VM ops"
+    );
+    let backlog: i64 = e
+        .idx
+        .conn
+        .query_row(
+            "SELECT COUNT(*) FROM files WHERE path >= 'backlog/' AND path < 'backlog0'",
+            [],
+            |r| r.get(0),
+        )
+        .unwrap();
+    assert_eq!(backlog, 50_000, "outside rows are not vanish-cleaned");
 }
 
 #[test]
@@ -1351,7 +1437,7 @@ fn a_v4_index_migrates_to_v5_keeping_its_rows_as_shell_locations() {
         .conn
         .query_row("PRAGMA user_version", [], |r| r.get(0))
         .unwrap();
-    assert_eq!(v, 9);
+    assert_eq!(v, crate::index::SCHEMA_VERSION);
     let row: (Vec<u8>, String, String, String) = idx
         .conn
         .query_row(
