@@ -4,6 +4,23 @@ User-visible changes, schema migrations, upgrade impact, and verification
 evidence for each release. Keep entries concise and write them in the same
 change set as the code they describe.
 
+## [0.15.14] - 2026-12-01
+
+### Fixed
+
+- Linux X11 GUI windows use a native GTK `HeaderBar` for client-side
+  decoration, so the window maps and stays viewable even when
+  `mutter-x11-frames` is absent (#1724).
+- Linux activation is owned through the GTK application ID on the session
+  D-Bus. Launching a duplicate raises and focuses the existing window; the
+  activation name is released automatically when the process exits or is
+  killed, with no lock files (#1725).
+- Disconnecting the private or session D-Bus connection during clipboard
+  paste no longer exits the GUI process, so local scanning and X11 clipboard
+  use can continue while the display stays up (#1726).
+- Repeat clicks on "Scan all" launch fresh rescans, and the X11 regression
+  test calibrates clicks in content coordinates (#1692).
+
 ## [0.15.13] - 2026-12-01
 
 ### Fixed
