@@ -394,7 +394,9 @@ async function loadDrives() {
   } catch (e) {
     status(`${t("drivesFailed")} ${errText(e)}`, true);
   }
-  drives = [...local, ...settings.remotes.map(remoteDrive)];
+  const indexed = locations.filter((l) => /^(ssh|adb):\/\//.test(l.host)).map(locationRemoteDrive);
+  const known = new Set(indexed.map((d) => d.path));
+  drives = [...local, ...indexed, ...settings.remotes.map(remoteDrive).filter((d) => !known.has(d.path))];
   renderDrives();
   if (!active()) renderMain();
 }
@@ -420,7 +422,7 @@ function driveRow(d) {
   // Two lines, basename-first: the old single label held the whole mount
   // path, so every "/media/<user>/…" drive truncated to the same prefix.
   const name = driveLines(d);
-  const b = el("button", { type: "button", class: "drive", onclick: () => enqueue("scan", d.path), "aria-label": `${t("scan")} ${driveName(d)}` },
+  const b = el("button", { type: "button", class: "drive", onclick: () => enqueue(d.indexed ? "index" : "scan", d.path), "aria-label": `${t("scan")} ${driveName(d)}` },
     icon(driveIcon(d)),
     el("span", { class: "drive-id" },
       el("span", { class: "drive-name", text: name.title }),
@@ -569,6 +571,23 @@ function rememberRemote(root) {
   saveSettings();
 }
 
+// An indexed remote location as a drive row. Unlike a merely remembered
+// ad-hoc scan, clicking it goes through the persistent index again.
+function locationRemoteDrive(l) {
+  const m = l.host.match(/^(ssh|adb):\/\/([^/]+)/);
+  const root = (l.roots.length ? l.roots : [l.root])[0];
+  return {
+    path: `${l.host}/${root}`,
+    label: m?.[2] || l.host,
+    fs: m?.[1] || "remote",
+    kind: "network",
+    media: "remote",
+    total: 0,
+    free: 0,
+    indexed: true,
+  };
+}
+
 // ---------------------- locations (the persistent index) ----------------------
 // The same index.db the CLI's `index` commands and the MCP server use: a
 // location added anywhere shows up for the others.
@@ -581,6 +600,7 @@ async function loadLocations() {
     status(`${t("locFailed")} ${errText(e)}`, true);
   }
   renderLocations();
+  loadDrives();
 }
 
 // One row per folder `index add` was given; clicking it scans it like a
@@ -2276,7 +2296,7 @@ $("btn-dupes").addEventListener("click", () => enqueue("dupes", $("path").value.
 $("btn-browse").addEventListener("click", browse);
 $("btn-settings").addEventListener("click", () => openSettings());
 $("btn-excludes").addEventListener("click", () => openSettings(true));
-$("btn-scan-all").addEventListener("click", () => drives.forEach((d, i) => enqueue("scan", d.path, { select: i === 0 })));
+$("btn-scan-all").addEventListener("click", () => drives.forEach((d, i) => enqueue(d.indexed ? "index" : "scan", d.path, { select: i === 0 })));
 $("btn-drives-refresh").addEventListener("click", loadDrives);
 $("btn-drive-view").addEventListener("click", () => {
   settings.drive_view = settings.drive_view === "tree" ? "flat" : "tree";
