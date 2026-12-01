@@ -610,9 +610,13 @@ fn refresh(locs: &[Loc], rows: &mut [Row], stats: &Counters, progress: &Progress
                 }
             };
             let st = stat_of(&meta);
-            // Inode numbers that do not survive a remount are stored as 0.
-            let ino = if locs[r.loc].ino_stable { st.ino } else { 0 };
-            if (st.size, st.mtime_ns, ino) != (r.size, r.mtime_ns, r.ino) {
+            // Inode numbers that do not survive a remount mean nothing,
+            // including legacy nonzero values left in rows a targeted scan
+            // never entered: compare and keep only the effective value 0.
+            let stable = locs[r.loc].ino_stable;
+            let ino = if stable { st.ino } else { 0 };
+            let stored_ino = if stable { r.ino } else { 0 };
+            if (st.size, st.mtime_ns, ino) != (r.size, r.mtime_ns, stored_ino) {
                 r.size = st.size;
                 r.mtime_ns = st.mtime_ns;
                 r.ino = ino;
@@ -620,12 +624,18 @@ fn refresh(locs: &[Loc], rows: &mut [Row], stats: &Counters, progress: &Progress
                 r.full = None;
                 r.dirty = true;
                 stats.changed.fetch_add(1, Ordering::Relaxed);
-            } else if r.racy {
-                // Unchanged stat, untrusted: its hashes may predate a write
-                // in the same timestamp tick. Read it again.
-                r.sample = None;
-                r.full = None;
-                r.dirty = true;
+            } else {
+                if !stable && r.ino != 0 {
+                    r.ino = 0;
+                    r.dirty = true;
+                }
+                if r.racy {
+                    // Unchanged stat, untrusted: its hashes may predate a write
+                    // in the same timestamp tick. Read it again.
+                    r.sample = None;
+                    r.full = None;
+                    r.dirty = true;
+                }
             }
             let racy = crate::index::is_racy(r.mtime_ns, start_ns);
             if racy != r.racy {
@@ -741,11 +751,14 @@ fn physical(locs: &[Loc], rows: &[Row]) -> Vec<Phys> {
         if r.excluded {
             continue;
         }
-        // No inode number (not unix): every name is its own file.
-        let key = if r.ino == 0 {
+        // No durable inode number (not unix, or a filesystem whose numbers
+        // change per mount): every name is its own file. Legacy nonzero
+        // values on such filesystems are noise, not physical identity.
+        let ino = if locs[r.loc].ino_stable { r.ino } else { 0 };
+        let key = if ino == 0 {
             (locs[r.loc].uuid.as_str(), r.dev, 0, r.path.as_str())
         } else {
-            (filesystem_of(&locs[r.loc].uuid), r.dev, r.ino, "")
+            (filesystem_of(&locs[r.loc].uuid), r.dev, ino, "")
         };
         let available = locs[r.loc].available;
         match at.get(&key) {
@@ -1357,6 +1370,113 @@ mod tests {
         assert_eq!(again.groups, r.groups);
         assert_eq!(again.stats.full_hashed, 0);
         assert_eq!(again.stats.sampled, 0);
+    }
+
+    #[test]
+    fn legacy_inodes_on_an_unstable_volume_do_not_clear_report_hashes() {
+        let e = Estate::new("unstable-report-refresh");
+        write(&e.loc("A").join("dup.bin"), &content(1));
+        write(&e.loc("B").join("copy/dup.bin"), &content(1));
+        for f in [e.loc("A").join("dup.bin"), e.loc("B").join("copy/dup.bin")] {
+            std::fs::File::options()
+                .write(true)
+                .open(f)
+                .unwrap()
+                .set_modified(SystemTime::now() - Duration::from_secs(7200))
+                .unwrap();
+        }
+        e.add("A");
+        e.add("B");
+        let first = e.report(&Estate::opts());
+        let before = e.row("A", "dup.bin");
+        assert!(before.2.is_some() && before.3.is_some());
+        let legacy: i64 = e
+            .idx
+            .conn
+            .query_row(
+                "SELECT f.ino FROM files f JOIN locations l ON l.id = f.location_id \
+                 WHERE l.uuid = 'vol-A' AND f.path = 'dup.bin'",
+                [],
+                |r| r.get(0),
+            )
+            .unwrap();
+        assert_ne!(legacy, 0, "fixture starts as a legacy nonzero-inode row");
+        e.idx
+            .conn
+            .execute(
+                "UPDATE locations SET ino_stable = 0 WHERE uuid = 'vol-A'",
+                [],
+            )
+            .unwrap();
+
+        let again = e.report(&Estate::opts());
+        assert_eq!(
+            (
+                again.stats.changed,
+                again.stats.sampled,
+                again.stats.full_hashed
+            ),
+            (0, 0, 0),
+            "same size+mtime on an inode-unstable volume is unchanged: {again:?}"
+        );
+        assert!(
+            e.reads().is_empty(),
+            "no evidence is re-read: {:?}",
+            e.reads()
+        );
+        assert_eq!(e.row("A", "dup.bin"), before);
+        let normalized: i64 = e
+            .idx
+            .conn
+            .query_row(
+                "SELECT f.ino FROM files f JOIN locations l ON l.id = f.location_id \
+                 WHERE l.uuid = 'vol-A' AND f.path = 'dup.bin'",
+                [],
+                |r| r.get(0),
+            )
+            .unwrap();
+        assert_eq!(normalized, 0, "the encountered row is normalized only");
+        assert_eq!(again.groups, first.groups);
+    }
+
+    #[test]
+    fn stale_inodes_on_an_offline_unstable_volume_do_not_merge_distinct_files() {
+        let e = Estate::new("unstable-offline-physical");
+        let bytes = content(7)[..1000].to_vec();
+        write(&e.loc("A").join("one.bin"), &bytes);
+        write(&e.loc("A").join("two.bin"), &bytes);
+        write(&e.loc("B").join("copy.bin"), &bytes);
+        e.add("A");
+        e.add("B");
+        // Emulate rows indexed before the filesystem was known to hand out
+        // unstable inode numbers: the same stale number may now be attached
+        // to two distinct offline files and proves nothing.
+        e.idx
+            .conn
+            .execute(
+                "UPDATE files SET ino = 424242 \
+                 WHERE location_id = (SELECT id FROM locations WHERE uuid = 'vol-A') \
+                 AND path IN ('one.bin', 'two.bin')",
+                [],
+            )
+            .unwrap();
+        e.idx
+            .conn
+            .execute(
+                "UPDATE locations SET ino_stable = 0 WHERE uuid = 'vol-A'",
+                [],
+            )
+            .unwrap();
+        e.unplug("A");
+
+        let r = e.report(&Estate::opts());
+        let gs = group_of(&r, 1000);
+        assert_eq!(gs.len(), 1, "{:#?}", r.groups);
+        let g = gs[0];
+        assert_eq!(g.copies.len(), 3, "{g:#?}");
+        assert_eq!(g.unique_copies, 3);
+        assert_eq!(g.available_copies, 1);
+        assert_eq!(g.reclaimable_bytes, 2000);
     }
 
     #[test]

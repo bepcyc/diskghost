@@ -377,7 +377,11 @@ fn plan_group(c: &Groups, roles: &[Role], policy: &Policy, d: &Draft) -> Option<
             size: row.size,
             mtime_ns: row.mtime_ns,
             dev: row.dev,
-            ino: row.ino,
+            ino: if c.locs[row.loc].ino_stable {
+                row.ino
+            } else {
+                0
+            },
             full: hash.clone(),
         }
     };
@@ -669,6 +673,48 @@ mod tests {
                 e.loc("B").join("f.bin").as_path()
             ]
         );
+    }
+
+    #[test]
+    fn stale_inodes_on_an_unstable_volume_do_not_merge_plan_copies() {
+        let e = Estate::new("plan-unstable-stale-inodes");
+        let bytes = content(7)[..1000].to_vec();
+        write(&e.loc("A").join("one.bin"), &bytes);
+        write(&e.loc("A").join("two.bin"), &bytes);
+        write(&e.loc("B").join("copy.bin"), &bytes);
+        e.add("A");
+        e.add("B");
+        // As on exFAT/FAT after remounts and inode-cache eviction, equal
+        // legacy numbers are not evidence that two offline paths share one
+        // physical file.
+        e.idx
+            .conn
+            .execute(
+                "UPDATE files SET ino = 424242 \
+                 WHERE location_id = (SELECT id FROM locations WHERE uuid = 'vol-A') \
+                 AND path IN ('one.bin', 'two.bin')",
+                [],
+            )
+            .unwrap();
+        e.idx
+            .conn
+            .execute(
+                "UPDATE locations SET ino_stable = 0 WHERE uuid = 'vol-A'",
+                [],
+            )
+            .unwrap();
+        e.unplug("A");
+
+        let p = plan(&e, &policy(1, Distinct::None));
+        let g = only(&p);
+        assert_eq!(g.unique_copies, 3, "{g:#?}");
+        let offline: Vec<&KeptCopy> = g
+            .kept
+            .iter()
+            .filter(|k| k.location_uuid == Estate::uuid("A"))
+            .collect();
+        assert_eq!(offline.len(), 2, "{g:#?}");
+        assert!(offline.iter().all(|k| k.why == KeepReason::Offline));
     }
 
     #[test]

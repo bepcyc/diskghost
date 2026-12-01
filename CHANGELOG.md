@@ -15,6 +15,10 @@ change set as the code they describe.
   `(size, mtime)` comparisons and normalized only for rows actually scanned
   or read. Collision counterparts outside the scan root keep their duplicate
   evidence and can still be sampled.
+- Duplicate reports and plans apply the same rule everywhere: unchanged
+  legacy rows no longer lose stored hashes merely because their stored inode
+  is nonzero, and stale inode numbers on offline inode-unstable volumes are
+  never treated as physical identity.
 
 ### Schema and upgrade impact
 
@@ -30,8 +34,11 @@ change set as the code they describe.
   SQLite VM work during the unchanged rescan.
 - New collision coverage proves legacy nonzero inodes do not prevent sampling
   either the scanned file or its outside collision counterpart.
-- Workspace tests: 338 passed, 0 failed, 2 ignored; GUI JS tests: 51 passed;
-  clippy `-D warnings` and `cargo fmt --check` passed.
+- New report and plan coverage proves stored hashes survive legacy-inode
+  normalization and equal stale inode numbers on offline inode-unstable
+  volumes do not merge distinct files into one physical copy.
+- Workspace tests: 341 passed, 0 failed, 2 ignored; GUI JS tests: 51 passed;
+  clippy `-D warnings` and `cargo fmt --check` passed with no warnings.
 
 ## [0.15.12] - 2026-12-01
 
