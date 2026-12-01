@@ -17,3 +17,6 @@ gui/src-tauri/gen/
 .claude/
 __pycache__/
 *.pyc
+
+# Local GUI review screenshots (never committed)
+screenshots/
