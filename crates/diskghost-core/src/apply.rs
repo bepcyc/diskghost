@@ -417,6 +417,7 @@ impl Run<'_> {
         let a = self.action;
         a.remote
             || a.location_uuid.starts_with("ssh://")
+            || a.location_uuid.starts_with("adb://")
             || self
                 .plan
                 .locations

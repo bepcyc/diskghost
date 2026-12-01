@@ -504,10 +504,10 @@ test("remembered remotes become drive rows under the remote group", () => {
 test("settings keep the drives view and remembered remotes", () => {
   const s = lib.mergeSettings({
     drive_view: "tree",
-    remotes: [{ url: "ssh://a//x", label: "a" }, { url: 5 }, "no"],
+    remotes: [{ url: "ssh://a//x", label: "a" }, { url: "adb://serial//x", label: "serial" }, { url: 5 }, "no"],
   });
   assert.equal(s.drive_view, "tree");
-  assert.deepEqual(s.remotes, [{ url: "ssh://a//x", label: "a" }]);
+  assert.deepEqual(s.remotes, [{ url: "ssh://a//x", label: "a" }, { url: "adb://serial//x", label: "serial" }]);
   assert.equal(lib.mergeSettings({}).drive_view, "flat");
   assert.deepEqual(lib.mergeSettings({}).remotes, []);
 });

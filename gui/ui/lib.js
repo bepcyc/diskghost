@@ -248,7 +248,7 @@
     if (["flat", "tree"].includes(saved.drive_view)) s.drive_view = saved.drive_view;
     if (Array.isArray(saved.remotes)) {
       s.remotes = saved.remotes
-        .filter((r) => r && typeof r.url === "string" && r.url.startsWith("ssh://"))
+        .filter((r) => r && typeof r.url === "string" && /^(ssh|adb):\/\//.test(r.url))
         .map((r) => ({ url: r.url, label: typeof r.label === "string" ? r.label : "" }));
     }
     return s;

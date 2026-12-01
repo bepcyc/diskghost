@@ -689,7 +689,7 @@ async function runFind(pattern, offset) {
 
 function renderFind(page) {
   const hits = page.files.map((f) => {
-    const remote = f.host.startsWith("ssh://");
+    const remote = /^(ssh|adb):\/\//.test(f.host);
     const where = remote ? `${f.host.slice(6)}:${f.root}` : String(f.root);
     const row = el("div", { class: "find-hit", tabindex: "0" },
       el("span", { class: "drive-name", text: baseName(String(f.path)) }),
@@ -1278,7 +1278,7 @@ function queuedView(j) {
 // A finished `index add`: the summary the engine returned, never invented.
 function indexedView(j) {
   const s = j.summary || {};
-  const remote = String(j.root).startsWith("ssh://");
+  const remote = /^(ssh|adb):\/\//.test(String(j.root));
   const notes = [];
   if (s.agent_note) notes.push(banner("info", `${t("locAgentNote")} ${s.agent_note}`));
   if (s.skipped) notes.push(banner("info", `${num(s.skipped)} ${t("kSkipped")}`));

@@ -727,7 +727,7 @@ fn algo_class(p: &Phys) -> Option<HashAlgo> {
 pub(crate) fn filesystem_of(uuid: &str) -> &str {
     // A remote uuid is already one filesystem: `ssh://host/<fs id>`, or
     // `ssh://host:<folder>` when the host told no usable fs id.
-    if uuid.starts_with("ssh://") || uuid.starts_with("dev:") {
+    if uuid.starts_with("ssh://") || uuid.starts_with("adb://") || uuid.starts_with("dev:") {
         uuid
     } else {
         uuid.split_once(':').map_or(uuid, |(fs, _)| fs)
@@ -1300,6 +1300,16 @@ mod tests {
         e.add("A");
         e.add("B");
         e
+    }
+
+    #[test]
+    fn remote_uuids_are_whole_filesystems() {
+        assert_eq!(filesystem_of("ssh://nas/root"), "ssh://nas/root");
+        assert_eq!(
+            filesystem_of("adb://192.168.1.3:5555:/storage/x"),
+            "adb://192.168.1.3:5555:/storage/x"
+        );
+        assert_eq!(filesystem_of("vol-a:/sub"), "vol-a");
     }
 
     #[test]
