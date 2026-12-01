@@ -25,6 +25,25 @@ for v in "$ws" "$gui_cargo" "$tauri"; do
     fi
 done
 
+[ -f CHANGELOG.md ] || {
+    echo "FAIL: CHANGELOG.md is missing" >&2
+    exit 1
+}
+section=$(awk -v head="## [$want]" '
+    index($0, head) == 1 {found=1; next}
+    found && index($0, "## [") == 1 {exit}
+    found {print}
+' CHANGELOG.md)
+printf '%s\n' "$section" | grep -Eq '^### .+' || {
+    echo "FAIL: CHANGELOG.md has no structured section for $want" >&2
+    exit 1
+}
+printf '%s\n' "$section" | grep -Eq '^- ' || {
+    echo "FAIL: CHANGELOG.md section for $want has no change bullets" >&2
+    exit 1
+}
+echo "changelog=$want section present"
+
 # The release remote is `forgejo` for the self-hosted binary release, `fork`
 # when this is a personal GitHub fork, else `origin` (the Forgejo CI clone itself).
 remote=$(git remote | grep -x forgejo || git remote | grep -x fork || echo origin)

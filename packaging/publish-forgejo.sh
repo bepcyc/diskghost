@@ -27,17 +27,27 @@ done
 auth=(-H "Authorization: token $token")
 json=(-H "Content-Type: application/json")
 
+notes=$(awk -v head="## [${tag#v}]" '
+    index($0, head) == 1 {found=1; next}
+    found && index($0, "## [") == 1 {exit}
+    found {print}
+' CHANGELOG.md)
+printf '%s\n' "$notes" | grep -Eq '^- ' || {
+    echo "no changelog bullets for $tag; run scripts/check-release.sh first" >&2
+    exit 1
+}
 release_json="$(curl -sk "${auth[@]}" "$api/repos/$repo/releases/tags/$tag" || true)"
 release_id="$(printf '%s' "$release_json" | jq -r '.id // empty' 2>/dev/null || true)"
 if [ -z "$release_id" ]; then
-    payload="$(jq -n --arg tag "$tag" \
-        '{tag_name: $tag, name: $tag, body: ("Automated Linux x86_64 release for " + $tag + "."), draft: true, prerelease: false}')"
+    payload="$(jq -n --arg tag "$tag" --arg body "$notes" \
+        '{tag_name: $tag, name: $tag, body: $body, draft: true, prerelease: false}')"
     created="$(curl -sk -f -X POST "${auth[@]}" "${json[@]}" -d "$payload" \
         "$api/repos/$repo/releases")"
     release_id="$(printf '%s' "$created" | jq -r '.id // empty')"
 else
     # Re-runs must not leave old or foreign assets in this release.
-    curl -sk -f -X PATCH "${auth[@]}" "${json[@]}" -d '{"draft":true}' \
+    curl -sk -f -X PATCH "${auth[@]}" "${json[@]}" \
+        -d "$(jq -n --arg body "$notes" '{draft:true, body:$body}')" \
         "$api/repos/$repo/releases/$release_id" >/dev/null
 fi
 if [ -z "$release_id" ]; then
