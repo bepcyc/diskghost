@@ -280,8 +280,9 @@ enum IndexAction {
     /// copies itself to ~/.cache/diskghost/ there (once per version) and runs
     /// as a read-only agent (BLAKE3); elsewhere, or with `--agent never`, the
     /// host's own tools are used (find, stat, b3sum / md5sum / sha1sum).
-    /// Without b3sum those MD5 / SHA-1 digests are only compared with each
-    /// other.
+    /// Without b3sum the host uses MD5 / SHA-1; reachable local candidates
+    /// are cross-hashed under that algorithm too, so matching bytes still
+    /// group together.
     Add {
         /// Folders to index (local paths, ssh://host/path or adb://serial/path).
         #[arg(required = true)]

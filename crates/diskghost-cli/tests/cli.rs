@@ -13,6 +13,24 @@ fn sample_dir() -> &'static str {
 }
 
 #[test]
+fn index_add_help_describes_cross_algorithm_remote_evidence() {
+    let out = Command::new(bin())
+        .args(["index", "add", "--help"])
+        .output()
+        .expect("run diskghost");
+    assert!(out.status.success());
+    let s = String::from_utf8_lossy(&out.stdout);
+    assert!(
+        s.contains("cross-hashed under that algorithm"),
+        "missing cross-verification help:\n{s}"
+    );
+    assert!(
+        !s.contains("only compared with each other"),
+        "stale same-algorithm-only claim remains:\n{s}"
+    );
+}
+
+#[test]
 fn scan_human_output() {
     let out = Command::new(bin())
         .args(["scan", sample_dir(), "--top", "3"])
