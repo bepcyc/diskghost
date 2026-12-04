@@ -98,7 +98,7 @@
     allIndexedLocations: "all indexed locations",
     dupesIndexNote: "Persistent index across every location. Remote copies are shown with their host and never changed.",
     dupesPagePartial: "showing {shown} of {total} groups — actions cover loaded groups only",
-    sampleOnly: "ends only", probableCopy: "probable", offlineCopy: "offline", remoteCopy: "remote", localCopy: "local",
+    sampleOnly: "ends only", probableCopy: "probable", offlineCopy: "offline", remoteCopy: "remote", localCopy: "local", proofAlgos: "proof",
     del: "Delete", deleting: "Removing…", removedMsg: "removed", errors: "error(s)",
     confirmTrash: "Move to the Recycle Bin?", confirmDelete: "Delete permanently?",
     confirmDeleteWarn: "This cannot be undone.", ok: "OK",
@@ -252,7 +252,7 @@
     locViaShell: "the host's shell tools",
     locIncomplete: "Incomplete walk — the files it could not read were kept in the index.",
     locAgentNote: "The agent was not used — the host's shell tools ran instead:",
-    locAlgoNote: "No b3sum on the host — its digests are compared only with each other.",
+    locAlgoNote: "No b3sum on the host — local candidates are cross-hashed under its digest algorithm when compared.",
   },
   de: {
     sideLabel: "Laufwerke, Scans und Duplikatsuchen", pathLabel: "Ordnerpfad", pathKeys: "Strg+L springt hierher · Enter scannt", placeholder: "Ordnerpfad einfügen, Ordner irgendwo hinziehen oder Durchsuchen…",
@@ -343,7 +343,7 @@
     allIndexedLocations: "alle indizierten Orte",
     dupesIndexNote: "Bleibender Index über alle Orte. Ferne Kopien werden mit ihrem Host gezeigt und nie verändert.",
     dupesPagePartial: "zeige {shown} von {total} Gruppen — Aktionen gelten nur für geladene Gruppen",
-    sampleOnly: "nur Enden", probableCopy: "wahrscheinlich", offlineCopy: "offline", remoteCopy: "fern", localCopy: "lokal",
+    sampleOnly: "nur Enden", probableCopy: "wahrscheinlich", offlineCopy: "offline", remoteCopy: "fern", localCopy: "lokal", proofAlgos: "Nachweis",
     del: "Löschen", deleting: "Entferne…", removedMsg: "entfernt", errors: "Fehler",
     confirmTrash: "In den Papierkorb verschieben?", confirmDelete: "Endgültig löschen?",
     confirmDeleteWarn: "Das lässt sich nicht rückgängig machen.", ok: "OK",
@@ -494,7 +494,7 @@
     locViaShell: "die Shell-Werkzeuge des Hosts",
     locIncomplete: "Unvollständiger Durchlauf — Dateien, die nicht gelesen werden konnten, blieben im Index.",
     locAgentNote: "Der Agent wurde nicht benutzt — stattdessen liefen die Shell-Werkzeuge des Hosts:",
-    locAlgoNote: "Kein b3sum auf dem Host — seine Digests sind nur untereinander vergleichbar.",
+    locAlgoNote: "Kein b3sum auf dem Host — lokale Kandidaten werden beim Vergleich mit seinem Digest-Verfahren gehasht.",
   },
 };
 });

@@ -348,6 +348,16 @@ test("dropReclaimed removes handled copies and finished groups", () => {
     ["c", ["/k/c", "/x/c"], [7, 7], 7],
   ]);
   assert.equal(groups[0].files.length, 3); // the input is not modified
+  const remoteMeta = [
+    { files: ["/local/a.bin", "/local/b.bin", "ssh://nas//storage/a.bin"], reclaimable_by_file: [8, 8, 0], wasted: 8,
+      copies: [{ remote: false, available: true }, { remote: false, available: true }, { remote: true, available: true }],
+      prot: [false, false, false] },
+  ];
+  const synced = lib.dropReclaimed(remoteMeta, ["/local/a.bin"])[0];
+  assert.deepEqual(synced.files, ["/local/b.bin", "ssh://nas//storage/a.bin"]);
+  assert.deepEqual(synced.copies.map((c) => c.remote), [false, true], "copy metadata stays on its own path");
+  assert.equal(lib.dupCopyActionable(synced, 1), false, "the remote copy never becomes actionable");
+  assert.deepEqual(synced.prot, [false, false]);
   assert.deepEqual(lib.dropReclaimed(groups, []).length, 3);
 });
 
@@ -443,6 +453,19 @@ test("locationForPath resolves SSH and ADB targets to their longest indexed root
   assert.equal(lib.locationForPath(locations, "ssh://nas//elsewhere/a.bin"), null);
 });
 
+test("defaultDupKeeper prefers a local copy but honours an explicit remote keeper", () => {
+  const copy = (remote, available = true, probable = false) => ({ remote, available, probable });
+  const g = {
+    files: ["ssh://nas//storage/a.bin", "/local/a.bin", "/local/b.bin"],
+    copies: [copy(true), copy(false), copy(false)],
+    prot: [false, false, false],
+  };
+  assert.equal(lib.defaultDupKeeper(g, null), "/local/a.bin");
+  assert.equal(lib.defaultDupKeeper(g, "ssh://nas//storage/a.bin"), "ssh://nas//storage/a.bin");
+  const protectedFirst = { ...g, prot: [true, false, false] };
+  assert.equal(lib.defaultDupKeeper(protectedFirst, null), "ssh://nas//storage/a.bin", "protected keeper rule is unchanged");
+});
+
 test("reclaimPlan treats remote copies as evidence but never as mutation targets", () => {
   const copy = (remote, available = true, probable = false) => ({ remote, available, probable });
   const remoteKept = {
@@ -452,8 +475,11 @@ test("reclaimPlan treats remote copies as evidence but never as mutation targets
     copies: [copy(true), copy(false), copy(false)],
   };
   const p = lib.reclaimPlan([remoteKept], new Map(), false);
-  assert.deepEqual(p.jobs, [{ keep: "ssh://nas//data/a.bin", remove: ["/local/a.bin", "/local/b.bin"], size: 10, prot: false, bytes: 20 }]);
-  assert.equal(p.bytes, 20);
+  assert.deepEqual(p.jobs, [{ keep: "/local/a.bin", remove: ["/local/b.bin"], size: 10, prot: false, bytes: 10 }]);
+  assert.equal(p.bytes, 10);
+  const explicitRemote = lib.reclaimPlan([remoteKept], new Map([["r", "ssh://nas//data/a.bin"]]), false);
+  assert.deepEqual(explicitRemote.jobs[0], { keep: "ssh://nas//data/a.bin", remove: ["/local/a.bin", "/local/b.bin"], size: 10, prot: false, bytes: 20 },
+    "an explicitly chosen remote keeper is evidence for removing both local copies");
 
   const localKept = {
     ...remoteKept,

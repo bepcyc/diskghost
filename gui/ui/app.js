@@ -2238,7 +2238,7 @@ function dupesView(j) {
             el("span", { class: "num", text: tf("dupLogicalSize", { b: human(g.size) }) }),
             el("span", { class: "muted", text: t(`cat_${g.cat}`) }),
             g.anyProt ? el("span", { class: "tag is-warn", title: t("protWhy") }, icon("lock"), t("protBadge")) : null,
-            el("span", { class: "tag", title: g.digest ? `${g.algo.toUpperCase()} ${g.digest}` : `${t("sampleOnly")} ${g.sample || ""}` }, icon(g.digest ? "check" : "alert"), g.digest ? t("identical") : t("probableCopy")),
+            el("span", { class: "tag", title: g.digest ? `${g.algo.toUpperCase()} ${g.digest}${g.proof_algos?.length ? ` · ${t("proofAlgos")}: ${g.proof_algos.join(", ")}` : ""}` : `${t("sampleOnly")} ${g.sample || ""}` }, icon(g.digest ? "check" : "alert"), g.digest ? t("identical") : t("probableCopy")),
             el("span", { class: "dup-waste num", text: `${human(reclaimable(g))} ${t("reclaimable")}` })));
         g.files.forEach((f, i) => {
           const c = Array.isArray(g.copies) ? g.copies[i] : null;
@@ -2254,7 +2254,8 @@ function dupesView(j) {
             el("span", { class: "with-ic dup-path" },
               g.prot[i] ? icon("lock", t("protWhy")) : c?.remote ? icon("network") : null,
               el("span", { class: "path", text: f }),
-              c ? el("span", { class: "tag", title: `${t("locUuid")}: ${c.location_uuid}` }, icon(c.remote ? "network" : "drive"), where) : null)));
+              c ? el("span", { class: "tag", title: `${t("locUuid")}: ${c.location_uuid}` }, icon(c.remote ? "network" : "drive"), where) : null,
+              c?.proof_algo && c.proof_algo !== g.algo ? el("span", { class: "tag", title: `${t("proofAlgos")}: ${c.proof_algo}${c.proof_digest ? ` · ${c.proof_digest}` : ""}` }, c.proof_algo.toUpperCase()) : null)));
         });
         frag.append(box);
       }
@@ -2275,10 +2276,7 @@ function computeShown(j) {
 // The copy kept by default: a program's own file if the group has one (so
 // the user's stray copy is what goes), else the first. Same rule as reclaimPlan.
 function keptPath(j, g) {
-  const chosen = j.keep.get(g.hash);
-  if (chosen && g.files.includes(chosen)) return chosen;
-  const i = g.prot ? g.prot.indexOf(true) : -1;
-  return g.files[i >= 0 ? i : 0];
+  return defaultDupKeeper(g, j.keep.get(g.hash));
 }
 
 async function reclaimShown(j, dryRun) {

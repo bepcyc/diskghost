@@ -571,6 +571,9 @@ struct GuiDupCopy {
     remote: bool,
     available: bool,
     probable: bool,
+    proof_algo: Option<String>,
+    proof_digest: Option<String>,
+    keeper: bool,
     suggest: Option<Suggest>,
     shared_inodes: Vec<String>,
 }
@@ -583,6 +586,7 @@ struct GuiDupGroup {
     hash: String,
     digest: Option<String>,
     algo: String,
+    proof_algos: Vec<String>,
     sample: Option<String>,
     size: u64,
     files: Vec<String>,
@@ -651,6 +655,9 @@ fn gui_copy(copy: &GroupCopy, status: Option<&LocationStatus>) -> GuiDupCopy {
         remote: diskghost_core::remote::is_remote_host(&host),
         available: copy.available,
         probable: copy.probable,
+        proof_algo: copy.proof_algo.clone(),
+        proof_digest: copy.proof_digest.clone(),
+        keeper: copy.keeper,
         suggest: copy.suggest,
         shared_inodes: copy
             .shared_inodes
@@ -673,11 +680,7 @@ fn gui_group(group: &IndexGroup, status: &[LocationStatus]) -> GuiDupGroup {
         .iter()
         .map(|c| if local_actionable(c) { group.size } else { 0 })
         .collect();
-    let local_copies = copies.iter().filter(|c| local_actionable(c)).count() as u64;
-    let keeper_is_local = copies.first().is_some_and(local_actionable);
-    let wasted = group
-        .size
-        .saturating_mul(local_copies.saturating_sub(u64::from(keeper_is_local)));
+    let wasted = group.actionable_bytes;
     let key = group
         .hash
         .clone()
@@ -693,6 +696,7 @@ fn gui_group(group: &IndexGroup, status: &[LocationStatus]) -> GuiDupGroup {
         hash: key,
         digest: group.hash.clone(),
         algo: group.algo.clone(),
+        proof_algos: group.proof_algos.clone(),
         sample: group.sample.clone(),
         size: group.size,
         files,
@@ -2194,6 +2198,7 @@ mod tests {
         let group = IndexGroup {
             hash: Some("digest".into()),
             algo: "blake3".into(),
+            proof_algos: vec!["blake3".into()],
             sample: None,
             size: 10,
             copies: vec![
@@ -2202,6 +2207,9 @@ mod tests {
                     path: PathBuf::from("/storage/a.bin"),
                     available: true,
                     probable: false,
+                    proof_algo: Some("blake3".into()),
+                    proof_digest: Some("digest".into()),
+                    keeper: true,
                     shared_inodes: vec![],
                     suggest: Some(Suggest::Keep),
                 },
@@ -2210,6 +2218,9 @@ mod tests {
                     path: PathBuf::from("/local/a.bin"),
                     available: true,
                     probable: false,
+                    proof_algo: Some("blake3".into()),
+                    proof_digest: Some("digest".into()),
+                    keeper: false,
                     shared_inodes: vec![],
                     suggest: Some(Suggest::Reclaimable),
                 },
@@ -2218,6 +2229,9 @@ mod tests {
                     path: PathBuf::from("/storage/emulated/0/a.bin"),
                     available: true,
                     probable: true,
+                    proof_algo: None,
+                    proof_digest: None,
+                    keeper: false,
                     shared_inodes: vec![],
                     suggest: None,
                 },
@@ -2263,6 +2277,7 @@ mod tests {
         let group = IndexGroup {
             hash: Some("digest".into()),
             algo: "blake3".into(),
+            proof_algos: vec!["blake3".into()],
             sample: None,
             size: 10,
             copies: vec![GroupCopy {
@@ -2270,6 +2285,9 @@ mod tests {
                 path: PathBuf::from("/storage/a.bin"),
                 available: true,
                 probable: false,
+                proof_algo: Some("blake3".into()),
+                proof_digest: Some("digest".into()),
+                keeper: true,
                 shared_inodes: vec![],
                 suggest: Some(Suggest::Keep),
             }],

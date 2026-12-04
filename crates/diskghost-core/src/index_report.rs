@@ -9,7 +9,10 @@
 //!
 //! Copies are *physical*: names sharing one inode (hard links, a second
 //! mount of the same filesystem) are one copy, listed with its other names.
-//! Offline copies count but are never suggested for any action.
+//! Offline and remote copies count as evidence but are never suggested for
+//! any action. `actionable_bytes` counts only reachable local copies; when
+//! the evidence keeper is remote every redundant local copy counts, because
+//! the bytes are still preserved by the remote evidence.
 //!
 //! Remote (ssh/adb) locations are never read from here: their digests were
 //! made on the remote host by `index add`. When that host had only MD5 or
@@ -96,8 +99,15 @@ pub struct IndexGroup {
     /// (all members are offline and only their ends were ever read).
     pub hash: Option<String>,
     /// The algorithm of `hash`: `blake3`, or `md5` / `sha1` for a group of
-    /// remote files hashed by a host without `b3sum`.
+    /// remote files hashed by a host without `b3sum`. This is the digest of
+    /// the representative content, not a claim that every copy was proven
+    /// under it; see `proof_algos` and each copy's `proof_algo`.
     pub algo: String,
+    /// Every whole-file digest algorithm a confirmed copy was proven under,
+    /// strongest first. A cross-verified local/SSH/ADB group commonly says
+    /// `["blake3", "md5"]`: the remote content was not re-read and is not
+    /// claimed to be BLAKE3-proven.
+    pub proof_algos: Vec<String>,
     /// BLAKE3 of both ends, hex, when known.
     pub sample: Option<String>,
     pub size: u64,
@@ -111,8 +121,10 @@ pub struct IndexGroup {
     pub probable_copies: u64,
     /// `size × (unique_copies − 1)`: what one copy per content would free.
     pub reclaimable_bytes: u64,
-    /// `size × (available_copies − 1)`: the part reachable now, without
-    /// relying on any offline copy.
+    /// Logical bytes in reachable local copies that may be acted on now.
+    /// Remote copies never count as actions; a remote copy may still be the
+    /// evidence keeper, in which case every redundant reachable local copy
+    /// counts.
     pub actionable_bytes: u64,
     /// A copy lives on a copy-on-write filesystem (or one whose kind is not
     /// known): copies may already share their blocks, so deleting one may
@@ -132,8 +144,18 @@ pub struct GroupCopy {
     pub probable: bool,
     /// Further names of this very inode: removing `path` alone frees nothing.
     pub shared_inodes: Vec<PathBuf>,
-    /// What to do with it; `None` for offline and probable copies — they
-    /// are never suggested for any action.
+    /// The whole-file evidence this copy carries, when it is confirmed. In a
+    /// cross-verified group a local copy may say `blake3` while an SSH/ADB
+    /// copy says `md5` or `sha1`; the weaker evidence is never upgraded or
+    /// hidden.
+    pub proof_algo: Option<String>,
+    /// Hex digest under `proof_algo`.
+    pub proof_digest: Option<String>,
+    /// The copy the report treats as the evidence keeper. A remote keeper is
+    /// evidence only: it is never a mutation target.
+    pub keeper: bool,
+    /// What to do with it; `None` for remote, offline and probable copies —
+    /// they are never suggested for any action.
     pub suggest: Option<Suggest>,
 }
 
@@ -1309,32 +1331,67 @@ fn render(locs: &[Loc], rows: &[Row], phys: &[Phys], g: &Draft) -> IndexGroup {
     let mut probable = g.probable.clone();
     probable.sort_by_key(|&p| names(p)[0].clone());
 
+    let keeper = reachable.first().copied();
+    let proof = |p: usize| -> Option<(HashAlgo, String)> {
+        let ph = &phys[p];
+        if let Some(f) = ph.full {
+            return Some((HashAlgo::Blake3, hex(&f)));
+        }
+        if let Some((a, d)) = &ph.alt {
+            return Some((*a, hex(d)));
+        }
+        ph.extra.iter().next().map(|(a, d)| (*a, hex(d)))
+    };
     let copy = |p: usize, probable: bool, suggest: Option<Suggest>| {
         let mut n = names(p);
         let path = n.remove(0);
+        let (proof_algo, proof_digest) = proof(p)
+            .map(|(a, d)| (Some(a.as_str().into()), Some(d)))
+            .unwrap_or((None, None));
         GroupCopy {
             location_uuid: loc_of(p).uuid.clone(),
             path,
             available: phys[p].available,
             probable,
             shared_inodes: n,
+            proof_algo,
+            proof_digest,
+            keeper: !probable && keeper == Some(p),
             suggest,
         }
     };
     let mut copies = Vec::new();
-    for (i, &p) in reachable.iter().enumerate() {
-        let s = if i == 0 {
-            Suggest::Keep
+    for &p in &reachable {
+        let s = if phys[p].remote {
+            None
+        } else if keeper == Some(p) {
+            Some(Suggest::Keep)
         } else {
-            Suggest::Reclaimable
+            Some(Suggest::Reclaimable)
         };
-        copies.push(copy(p, false, Some(s)));
+        copies.push(copy(p, false, s));
     }
     copies.extend(away.iter().map(|&p| copy(p, false, None)));
     copies.extend(probable.iter().map(|&p| copy(p, true, None)));
 
     let unique = g.confirmed.len() as u64;
     let available = reachable.len() as u64;
+    let actionable_copies = reachable
+        .iter()
+        .filter(|&&p| !phys[p].remote && keeper != Some(p))
+        .count() as u64;
+    let mut proof_algos: Vec<HashAlgo> = g
+        .confirmed
+        .iter()
+        .filter_map(|&p| proof(p).map(|(a, _)| a))
+        .collect();
+    proof_algos.sort_by_key(|a| {
+        HashAlgo::CHAIN
+            .iter()
+            .position(|x| x == a)
+            .unwrap_or(HashAlgo::CHAIN.len())
+    });
+    proof_algos.dedup();
     let b3hex = |h: [u8; 32]| blake3::Hash::from(h).to_hex().to_string();
     let (algo, hash) = match (&g.full, &g.alt) {
         (Some(f), _) => (HashAlgo::Blake3, Some(b3hex(*f))),
@@ -1343,6 +1400,7 @@ fn render(locs: &[Loc], rows: &[Row], phys: &[Phys], g: &Draft) -> IndexGroup {
     };
     IndexGroup {
         algo: algo.as_str().into(),
+        proof_algos: proof_algos.iter().map(|a| a.as_str().into()).collect(),
         hash,
         sample: g.sample.map(b3hex),
         size: g.size,
@@ -1351,7 +1409,7 @@ fn render(locs: &[Loc], rows: &[Row], phys: &[Phys], g: &Draft) -> IndexGroup {
         available_copies: available,
         probable_copies: g.probable.len() as u64,
         reclaimable_bytes: g.size.saturating_mul(unique.saturating_sub(1)),
-        actionable_bytes: g.size.saturating_mul(available.saturating_sub(1)),
+        actionable_bytes: g.size.saturating_mul(actionable_copies),
         savings_may_be_shared: g.confirmed.iter().any(|&p| loc_of(p).cow),
     }
 }

@@ -197,7 +197,7 @@ pub(crate) fn definitions() -> Vec<Value> {
         def(
             "dupes_report",
             "Duplicate report",
-            "Duplicate groups across every indexed location, offline ones included, biggest reclaimable first: copies (location, path, available, probable, shared inodes, suggested keep/reclaimable), unique_copies, reclaimable and actionable bytes, a copy-on-write warning, locations, single-copy counts per location, hash stats and warnings. Missing hashes are computed once and stored in the index (a writer job): the answer is inline when ready within ~20 s, else a job_id to poll. Reports counts only for single-copy files, never their paths. Changes no file.",
+            "Duplicate groups across every indexed location, offline ones included, biggest reclaimable first: copies (location, path, available, probable, proof_algo/proof_digest, evidence keeper, shared inodes, suggested keep/reclaimable for local copies only), unique_copies, reclaimable and actionable bytes (local actions only), a copy-on-write warning, locations, single-copy counts per location, hash stats and warnings. Missing hashes are computed once and stored in the index (a writer job): the answer is inline when ready within ~20 s, else a job_id to poll. Reports counts only for single-copy files, never their paths. Changes no file.",
             json!({
                 "min_size_bytes": page("Ignore files smaller than this (default 1048576)."),
                 "limit": json!({"type": "integer", "minimum": 1, "maximum": MAX_LIMIT, "description": "Groups per page (default 50, max 500)."}),

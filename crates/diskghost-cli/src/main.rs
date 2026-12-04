@@ -1009,6 +1009,12 @@ fn print_index_dupes(r: &IndexDupesReport, singles_file: Option<&Path>) {
             } else {
                 format!(" {}", g.algo)
             };
+            let proofs =
+                if g.proof_algos.len() > 1 || g.proof_algos.first().is_some_and(|a| a != &g.algo) {
+                    format!(" proof: {}", g.proof_algos.join("+"))
+                } else {
+                    String::new()
+                };
             print!(
                 "  {} cop{} x {} logical ({} redundant) [{id}{algo}]",
                 g.unique_copies,
@@ -1016,6 +1022,7 @@ fn print_index_dupes(r: &IndexDupesReport, singles_file: Option<&Path>) {
                 human_size(g.size),
                 human_size(g.reclaimable_bytes),
             );
+            print!("{proofs}");
             if g.probable_copies > 0 {
                 print!(" +{} probable", g.probable_copies);
             }
@@ -1031,7 +1038,13 @@ fn print_index_dupes(r: &IndexDupesReport, singles_file: Option<&Path>) {
                     (None, false, _) => "offline",
                     (None, true, _) => "",
                 };
-                println!("      {:<12} {}", what, c.path.display());
+                let proof = c
+                    .proof_algo
+                    .as_deref()
+                    .filter(|a| Some(*a) != g.proof_algos.first().map(String::as_str))
+                    .map(|a| format!(" [{a}-proof]"))
+                    .unwrap_or_default();
+                println!("      {:<12} {}{}", what, c.path.display(), proof);
                 for n in &c.shared_inodes {
                     println!("      {:<12} {} (same file, another name)", "", n.display());
                 }

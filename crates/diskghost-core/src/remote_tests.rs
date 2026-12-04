@@ -812,6 +812,7 @@ fn shell_md5_copies_are_cross_verified_with_local_blake3_copies() {
     assert_eq!(r.groups.len(), 1, "{:#?}", r.groups);
     let g = &r.groups[0];
     assert_eq!(g.algo, "blake3");
+    assert_eq!(g.proof_algos, ["blake3", "md5"]);
     assert_eq!(g.unique_copies, 4);
     assert_eq!(
         g.hash.as_deref(),
@@ -827,6 +828,24 @@ fn shell_md5_copies_are_cross_verified_with_local_blake3_copies() {
     assert_eq!(
         g.copies.iter().filter(|c| c.location_uuid == UUID).count(),
         2
+    );
+    let b3 = blake3::hash(&content(1)).to_hex().to_string();
+    let md5 = hex(&FakeHost::digest("md5sum", &content(1)));
+    for c in &g.copies {
+        if c.location_uuid == UUID {
+            assert_eq!(c.proof_algo.as_deref(), Some("md5"), "{c:#?}");
+            assert_eq!(c.proof_digest.as_deref(), Some(md5.as_str()));
+            assert_eq!(c.suggest, None, "remote copies are evidence, never actions");
+        } else {
+            assert_eq!(c.proof_algo.as_deref(), Some("blake3"), "{c:#?}");
+            assert_eq!(c.proof_digest.as_deref(), Some(b3.as_str()));
+        }
+    }
+    assert_eq!(g.copies.iter().filter(|c| c.keeper).count(), 1);
+    assert_eq!(
+        g.actionable_bytes,
+        2 * BIG as u64,
+        "the remote keeper is evidence; only the two local copies can ever be acted on"
     );
     assert!(r.unverifiable.is_empty(), "{:#?}", r.unverifiable);
 }

@@ -370,14 +370,26 @@
       .map((g) => {
         const files = [];
         const reclaimable_by_file = [];
+        const keptAt = [];
         g.files.forEach((f, i) => {
           if (!gone.has(f)) {
+            keptAt.push(i);
             files.push(f);
             reclaimable_by_file.push(g.reclaimable_by_file[i]);
           }
         });
+        // `copies` and `prot` are parallel to `files`; dropping one without
+        // the others would put remote truth onto the wrong path.
+        const parallel = (a) => Array.isArray(a) && a.length === g.files.length ? keptAt.map((i) => a[i]) : a;
         const wasted = reclaimable_by_file.slice(1).reduce((sum, bytes) => sum + bytes, 0);
-        return { ...g, files, reclaimable_by_file, wasted };
+        return {
+          ...g,
+          files,
+          reclaimable_by_file,
+          copies: parallel(g.copies),
+          prot: parallel(g.prot),
+          wasted,
+        };
       })
       .filter((g) => g.files.length > 1);
   }
@@ -764,14 +776,26 @@
   // `keep` by hash, else a program's own copy, else the first) and the copies
   // removed — never a program/game file unless `withProt`. Totals cover every
   // group passed in, rendered or not, so a confirmation can name them all.
+  // The copy a duplicate group keeps when the user has not chosen one: a
+  // protected program/game file first, then a reachable confirmed local copy.
+  // Remote copies are evidence and remain an explicit keeper choice, never
+  // the silent default for local mutation.
+  function defaultDupKeeper(g, chosen) {
+    if (chosen && g.files.includes(chosen)) return chosen;
+    const flags = g.prot || g.files.map(isProtectedPath);
+    const pi = flags.indexOf(true);
+    if (pi >= 0) return g.files[pi];
+    const local = g.files.findIndex((_, i) => dupCopyActionable(g, i));
+    return g.files[local >= 0 ? local : 0];
+  }
+
   function reclaimPlan(groups, keep, withProt) {
     const jobs = [];
     let files = 0, bytes = 0, prot = false;
     for (const g of groups || []) {
       const flags = g.prot || g.files.map(isProtectedPath);
       const chosen = keep && keep.get ? keep.get(g.hash) : null;
-      const pi = flags.indexOf(true);
-      const kept = chosen && g.files.includes(chosen) ? chosen : g.files[pi >= 0 ? pi : 0];
+      const kept = defaultDupKeeper({ ...g, prot: flags }, chosen);
       const remove = [];
       let groupBytes = 0;
       g.files.forEach((f, i) => {
@@ -798,6 +822,6 @@
     diskOf, deviceKey, volumeName, deviceTree,
     locationTarget, locationForPath, dupCopyActionable, indexJobView,
     estimateScan, exceedsUsed, COMPRESS_FS,
-    isProtectedPath, folderSets, protectedExcludes, dropReclaimed,
+    isProtectedPath, folderSets, protectedExcludes, dropReclaimed, defaultDupKeeper,
   };
 });
