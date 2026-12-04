@@ -31,6 +31,65 @@ fn index_add_help_describes_cross_algorithm_remote_evidence() {
 }
 
 #[test]
+fn dupes_help_describes_remote_targets_as_indexed_evidence() {
+    let out = Command::new(bin())
+        .args(["dupes", "--help"])
+        .output()
+        .expect("run diskghost");
+    assert!(out.status.success());
+    let s = String::from_utf8_lossy(&out.stdout);
+    for needed in [
+        "ssh://host/path",
+        "adb://serial/path",
+        "indexed when needed",
+        "every indexed location",
+        "--agent",
+    ] {
+        assert!(s.contains(needed), "missing {needed:?} in dupes help:\n{s}");
+    }
+}
+
+#[test]
+fn dupes_local_path_rejects_index_only_controls() {
+    let db = std::env::temp_dir().join("diskghost-cli-unused-index.db");
+    let out = Command::new(bin())
+        .args([
+            "dupes",
+            "--db",
+            db.to_str().unwrap(),
+            "--singles",
+            sample_dir(),
+        ])
+        .output()
+        .expect("run diskghost");
+    assert!(!out.status.success());
+    let err = String::from_utf8_lossy(&out.stderr);
+    assert!(
+        err.contains("need --index or a remote ssh:// / adb:// target"),
+        "unexpected error: {err}"
+    );
+}
+
+#[test]
+fn dupes_agent_is_rejected_without_a_positional_remote_target() {
+    for args in [
+        vec!["dupes", "--agent", "never", sample_dir()],
+        vec!["dupes", "--index", "--agent", "never"],
+    ] {
+        let out = Command::new(bin())
+            .args(&args)
+            .output()
+            .expect("run diskghost");
+        assert!(!out.status.success(), "{args:?} unexpectedly succeeded");
+        let err = String::from_utf8_lossy(&out.stderr);
+        assert!(
+            err.contains("--agent applies only to a positional ssh:// or adb:// target"),
+            "{args:?}: unexpected error: {err}"
+        );
+    }
+}
+
+#[test]
 fn scan_human_output() {
     let out = Command::new(bin())
         .args(["scan", sample_dir(), "--top", "3"])
@@ -1127,12 +1186,34 @@ mod unix {
         script
     }
 
+    fn fake_adb(d: &std::path::Path) -> std::path::PathBuf {
+        use std::os::unix::fs::PermissionsExt;
+        let script = d.join("fake-adb");
+        std::fs::write(
+            &script,
+            "#!/bin/sh\n\
+             if [ \"$1\" = connect ]; then exit 0; fi\n\
+             if [ \"$1\" = \"-s\" ] && [ \"$3\" = shell ]; then\n\
+               cmd=$4\n\
+               exec sh -c \"$cmd\"\n\
+             fi\n\
+             echo \"fake-adb: unexpected args: $*\" >&2\n\
+             exit 2\n",
+        )
+        .unwrap();
+        std::fs::set_permissions(&script, std::fs::Permissions::from_mode(0o755)).unwrap();
+        script
+    }
+
     fn remote_cmd(d: &std::path::Path, args: &[&str]) -> std::process::Output {
         // The "remote" home is the scratch dir: an agent upload lands in
         // <scratch>/home/.cache/diskghost, never in the real home.
         Command::new(bin())
             .env("HOME", d.join("home"))
+            .env("XDG_DATA_HOME", d.join("home/.local/share"))
+            .env("XDG_STATE_HOME", d.join("home/.local/state"))
             .env("DISKGHOST_SSH", d.join("fake-ssh"))
+            .env("DISKGHOST_ADB", d.join("fake-adb"))
             .env("FAKE_SSH_DOWN", d.join("host-down"))
             .args(args)
             .output()
@@ -1393,6 +1474,191 @@ mod unix {
         assert_eq!(n[0]["unchanged"], 2);
         // The remote files were only read.
         assert_eq!(std::fs::read(remote.join("a.bin")).unwrap(), same);
+        std::fs::remove_dir_all(&d).ok();
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn dupes_of_an_ssh_url_indexes_it_and_reports_across_locations() {
+        let d = scratch("dupes-ssh-positional");
+        fake_ssh(&d);
+        let remote = std::fs::canonicalize(&d).unwrap().join("remote");
+        let local = d.join("local");
+        std::fs::create_dir_all(&remote).unwrap();
+        std::fs::create_dir_all(&local).unwrap();
+        let same: Vec<u8> = (0..50_000u32).map(|i| (i % 251) as u8).collect();
+        std::fs::write(remote.join("shared.bin"), &same).unwrap();
+        std::fs::write(local.join("shared.bin"), &same).unwrap();
+        let url = format!("ssh://fakehost/{}", remote.display());
+
+        let db = d.join("index.db");
+        let db_arg = db.to_str().unwrap();
+        let singles = d.join("singles.txt");
+        let singles_arg = singles.to_str().unwrap();
+        let out = remote_cmd(
+            &d,
+            &["index", "--db", db_arg, "add", local.to_str().unwrap()],
+        );
+        assert!(
+            out.status.success(),
+            "{}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+        let out = remote_cmd(
+            &d,
+            &[
+                "dupes",
+                "--db",
+                db_arg,
+                "--min-mb",
+                "0",
+                "--json",
+                "--singles",
+                "--singles-paths",
+                singles_arg,
+                "--agent",
+                "never",
+                &url,
+            ],
+        );
+        assert!(
+            out.status.success(),
+            "{}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+        let err = String::from_utf8_lossy(&out.stderr);
+        assert!(err.contains("note: indexed ssh://"), "{err}");
+        assert!(
+            err.contains("report covers every indexed location"),
+            "{err}"
+        );
+        assert!(singles.exists(), "--singles-paths file was not written");
+        let r: serde_json::Value = serde_json::from_slice(&out.stdout).unwrap();
+        let groups = r["groups"].as_array().unwrap();
+        assert_eq!(groups.len(), 1, "{r:#}");
+        assert_eq!(groups[0]["unique_copies"], 2, "{r:#}");
+        let locations: std::collections::BTreeSet<&str> = groups[0]["copies"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|c| c["location_uuid"].as_str().unwrap())
+            .collect();
+        assert_eq!(
+            locations.len(),
+            2,
+            "local and ssh evidence in one group: {r:#}"
+        );
+        let proof: std::collections::BTreeSet<&str> = groups[0]["proof_algos"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|a| a.as_str().unwrap())
+            .collect();
+        assert_eq!(proof, ["blake3", "md5"].into(), "{r:#}");
+        assert!(r["unverifiable"].as_array().unwrap().is_empty(), "{r:#}");
+
+        // Already covered by a scan root: the same report comes straight from
+        // the persistent index, without another remote indexing pass.
+        let out = remote_cmd(
+            &d,
+            &[
+                "dupes", "--db", db_arg, "--min-mb", "0", "--json", "--agent", "never", &url,
+            ],
+        );
+        assert!(
+            out.status.success(),
+            "{}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+        let err = String::from_utf8_lossy(&out.stderr);
+        assert!(
+            !err.contains("note: indexed ssh://"),
+            "already indexed target was indexed again: {err}"
+        );
+        let r: serde_json::Value = serde_json::from_slice(&out.stdout).unwrap();
+        assert_eq!(r["groups"].as_array().unwrap().len(), 1, "{r:#}");
+        std::fs::remove_dir_all(&d).ok();
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn dupes_of_an_adb_url_indexes_it_and_reports_across_locations() {
+        let d = scratch("dupes-adb-positional");
+        fake_adb(&d);
+        let remote = std::fs::canonicalize(&d).unwrap().join("remote");
+        let local = d.join("local");
+        std::fs::create_dir_all(&remote).unwrap();
+        std::fs::create_dir_all(&local).unwrap();
+        let same: Vec<u8> = (0..50_000u32).map(|i| (i % 251) as u8).collect();
+        std::fs::write(remote.join("shared.bin"), &same).unwrap();
+        std::fs::write(local.join("shared.bin"), &same).unwrap();
+        let url = format!("adb://emulator-5554/{}", remote.display());
+        let db = d.join("index.db");
+        let db_arg = db.to_str().unwrap();
+
+        let out = remote_cmd(
+            &d,
+            &["index", "--db", db_arg, "add", local.to_str().unwrap()],
+        );
+        assert!(
+            out.status.success(),
+            "{}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+        let out = remote_cmd(
+            &d,
+            &["dupes", "--db", db_arg, "--min-mb", "0", "--json", &url],
+        );
+        assert!(
+            out.status.success(),
+            "{}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+        let r: serde_json::Value = serde_json::from_slice(&out.stdout).unwrap();
+        let groups = r["groups"].as_array().unwrap();
+        assert_eq!(groups.len(), 1, "{r:#}");
+        assert_eq!(groups[0]["unique_copies"], 2, "{r:#}");
+        assert!(
+            r["locations"].as_array().unwrap().iter().any(|l| {
+                l["uuid"]
+                    .as_str()
+                    .is_some_and(|u| u.starts_with("adb://emulator-5554/"))
+            }),
+            "{r:#}"
+        );
+        assert!(r["unverifiable"].as_array().unwrap().is_empty(), "{r:#}");
+        std::fs::remove_dir_all(&d).ok();
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn dupes_of_a_remote_url_rejects_local_scan_and_mutation_options() {
+        let d = scratch("dupes-remote-rejected-options");
+        fake_ssh(&d);
+        let url = "ssh://fakehost//nowhere";
+        for extra in [
+            vec!["--reclaim", "delete"],
+            vec!["--apply"],
+            vec!["--cache", "cache.bin"],
+            vec!["--exclude", "*.tmp"],
+            vec!["--max-depth", "1"],
+            vec!["--follow-symlinks"],
+            vec!["--threads", "1"],
+            vec!["--mft"],
+            vec!["--one-file-system"],
+            vec!["--remote"],
+        ] {
+            let mut args = vec!["dupes", "--json", url];
+            args.extend(extra);
+            let out = remote_cmd(&d, &args);
+            assert!(!out.status.success(), "{args:?} unexpectedly succeeded");
+            let err = String::from_utf8_lossy(&out.stderr);
+            assert!(
+                err.contains("do not apply to ssh://"),
+                "{args:?}: unexpected error: {err}"
+            );
+            assert!(!err.contains("not a directory"), "{args:?}: {err}");
+        }
         std::fs::remove_dir_all(&d).ok();
     }
 

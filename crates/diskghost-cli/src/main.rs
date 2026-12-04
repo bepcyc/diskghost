@@ -153,7 +153,9 @@ enum Command {
     /// With --index: report from the persistent index across every indexed
     /// volume, unplugged ones included (see `diskghost index`).
     Dupes {
-        /// Directory to scan (not with --index).
+        /// Directory to scan, or a remote target ssh://host/path or
+        /// adb://serial/path. A remote target is indexed when needed, then
+        /// reported through the persistent index across every indexed location.
         #[arg(required_unless_present = "index", conflicts_with = "index")]
         path: Option<PathBuf>,
         /// Ignore files smaller than this many megabytes.
@@ -179,12 +181,13 @@ enum Command {
         /// Space estimates use logical sizes.
         #[arg(long)]
         index: bool,
-        /// Index database (default: as `diskghost index`).
-        #[arg(long, value_name = "FILE", requires = "index")]
+        /// Index database (default: as `diskghost index`; used by --index or a
+        /// remote target).
+        #[arg(long, value_name = "FILE")]
         db: Option<PathBuf>,
         /// Also count, per volume, the files that exist only once anywhere —
-        /// the ones no other copy protects.
-        #[arg(long, requires = "index")]
+        /// the ones no other copy protects. Only with --index or a remote target.
+        #[arg(long)]
         singles: bool,
         /// List those single-copy files too: into FILE (one path per line),
         /// or in the output when no FILE is given. Implies --singles.
@@ -192,10 +195,15 @@ enum Command {
             long,
             value_name = "FILE",
             num_args = 0..=1,
-            default_missing_value = "-",
-            requires = "index"
+            default_missing_value = "-"
         )]
         singles_paths: Option<PathBuf>,
+        /// Remote targets: `auto` uploads this program to ~/.cache/diskghost/
+        /// on a Linux x86_64 host and lets it list and hash there (falling
+        /// back to the host's shell tools when it cannot run); `never` always
+        /// uses the shell tools.
+        #[arg(long, value_enum)]
+        agent: Option<AgentArg>,
     },
     /// Persistent index of every file on registered volumes: a re-scan only
     /// re-reads files whose size, time or inode changed (exFAT/FAT: size or
@@ -587,20 +595,106 @@ fn main() -> ExitCode {
             db,
             singles,
             singles_paths,
+            agent,
         } => {
+            let has_singles_paths = singles_paths.is_some();
+            let opts = IndexReportOptions {
+                min_size: min_mb.saturating_mul(1024 * 1024),
+                singles: singles || has_singles_paths,
+                singles_paths: has_singles_paths,
+            };
+            let to_file = singles_paths.filter(|p| p.as_os_str() != "-");
             if index {
-                let opts = IndexReportOptions {
-                    min_size: min_mb.saturating_mul(1024 * 1024),
-                    singles: singles || singles_paths.is_some(),
-                    singles_paths: singles_paths.is_some(),
-                };
-                let to_file = singles_paths.filter(|p| p.as_os_str() != "-");
+                if agent.is_some() {
+                    eprintln!(
+                        "error: --agent applies only to a positional ssh:// or adb:// target"
+                    );
+                    return ExitCode::FAILURE;
+                }
                 return run_index_dupes(cli.json, db, &opts, to_file.as_deref());
             }
             let Some(path) = path else {
                 eprintln!("error: give a directory, or --index");
                 return ExitCode::FAILURE;
             };
+            if let Some(url) = ssh_url(&path).map(str::to_string) {
+                if let Err(e) = parse_remote_url(&url) {
+                    eprintln!("error: {e}");
+                    return ExitCode::FAILURE;
+                }
+                if reclaim_arg.is_some() || apply || cache.is_some() {
+                    eprintln!(
+                        "error: --reclaim, --apply and --cache are local-scan options and do not apply to {url}; indexed reports are read-only (use `diskghost plan --index` for a reviewed plan)"
+                    );
+                    return ExitCode::FAILURE;
+                }
+                if !walk.exclude.is_empty()
+                    || walk.max_depth.is_some()
+                    || walk.follow_symlinks
+                    || walk.threads.is_some()
+                    || walk.mft
+                    || walk.one_file_system
+                    || walk.remote
+                {
+                    eprintln!(
+                        "error: local walk options do not apply to {url}: the target uses the persistent index and is reported across every indexed location"
+                    );
+                    return ExitCode::FAILURE;
+                }
+                let (db, idx) = match open_index_db(db) {
+                    Ok(v) => v,
+                    Err(e) => {
+                        eprintln!("error: {e}");
+                        return ExitCode::FAILURE;
+                    }
+                };
+                let indexed = match remote_target_indexed(&idx, &url) {
+                    Ok(v) => v,
+                    Err(e) => {
+                        eprintln!("error: reading the index for {url}: {e}");
+                        return ExitCode::FAILURE;
+                    }
+                };
+                if !indexed {
+                    let scanned = with_progress(|p| {
+                        index_remote(&idx, &url, agent.unwrap_or(AgentArg::Auto).into(), p)
+                    })
+                    .and_then(|s| {
+                        let (scheme, host, _) = parse_remote_url(&url)
+                            .unwrap_or_else(|_| ("ssh".to_string(), String::new(), String::new()));
+                        idx.configure(&s.uuid, None, &format!("{scheme}://{host}"))
+                            .map(|()| s)
+                    });
+                    let scanned = match scanned {
+                        Ok(s) => s,
+                        Err(e) => {
+                            eprintln!("error: indexing {url}: {e}");
+                            return ExitCode::FAILURE;
+                        }
+                    };
+                    if let Some(n) = &scanned.agent_note {
+                        eprintln!(
+                            "note: agent not used for {url} — {n}; the host's shell tools were used"
+                        );
+                    }
+                    eprintln!(
+                        "note: indexed {url} on volume {}; the report covers every indexed location",
+                        scanned.uuid
+                    );
+                }
+                drop(idx);
+                return run_index_dupes(cli.json, Some(db), &opts, to_file.as_deref());
+            }
+            if agent.is_some() {
+                eprintln!("error: --agent applies only to a positional ssh:// or adb:// target");
+                return ExitCode::FAILURE;
+            }
+            if db.is_some() || singles || has_singles_paths {
+                eprintln!(
+                    "error: --db, --singles and --singles-paths need --index or a remote ssh:// / adb:// target"
+                );
+                return ExitCode::FAILURE;
+            }
             if !path.is_dir() {
                 eprintln!("error: not a directory: {}", path.display());
                 return ExitCode::FAILURE;
@@ -915,6 +1009,54 @@ fn finish_run(json: bool, r: &RunReport, what: &str) -> ExitCode {
     }
 }
 
+/// Whether the persistent index already has a scan root covering the remote
+/// URL's absolute path on exactly that ssh/adb host. This mirrors the GUI:
+/// an already indexed target goes straight to the estate-wide report, while
+/// an unindexed one is indexed first. Relative remote paths cannot be proven
+/// covered this way and are indexed.
+fn remote_target_indexed(idx: &Index, url: &str) -> std::io::Result<bool> {
+    let (scheme, host, target) = parse_remote_url(url)
+        .map_err(|e| std::io::Error::new(std::io::ErrorKind::InvalidInput, e))?;
+    if !target.starts_with('/') {
+        return Ok(false);
+    }
+    let target = target.trim_end_matches('/');
+    let target = if target.is_empty() { "/" } else { target };
+    let wanted_host = format!("{scheme}://{host}");
+    for location in idx.status_without_remote_probe()? {
+        if location.host != wanted_host {
+            continue;
+        }
+        let roots = if location.roots.is_empty() {
+            vec![location.root]
+        } else {
+            location.roots
+        };
+        if roots.iter().any(|root| remote_path_under(target, root)) {
+            return Ok(true);
+        }
+    }
+    Ok(false)
+}
+
+fn remote_path_under(path: &str, root: &Path) -> bool {
+    let Some(root) = root.to_str() else {
+        return false;
+    };
+    let root = root.trim_end_matches('/');
+    let root = if root.is_empty() { "/" } else { root };
+    root == "/" || path == root || path.starts_with(&format!("{root}/"))
+}
+
+fn open_index_db(db: Option<PathBuf>) -> Result<(PathBuf, Index), String> {
+    let Some(db) = db.or_else(default_index_db) else {
+        return Err("no --db given and no data directory ($XDG_DATA_HOME / $HOME) known".into());
+    };
+    Index::open(&db)
+        .map(|idx| (db.clone(), idx))
+        .map_err(|e| format!("cannot open index {}: {e}", db.display()))
+}
+
 /// `dupes --index`: the report from the persistent index.
 fn run_index_dupes(
     json: bool,
@@ -922,14 +1064,10 @@ fn run_index_dupes(
     opts: &IndexReportOptions,
     singles_file: Option<&Path>,
 ) -> ExitCode {
-    let Some(db) = db.or_else(default_index_db) else {
-        eprintln!("error: no --db given and no data directory ($XDG_DATA_HOME / $HOME) known");
-        return ExitCode::FAILURE;
-    };
-    let idx = match Index::open(&db) {
-        Ok(i) => i,
+    let (_db, idx) = match open_index_db(db) {
+        Ok(v) => v,
         Err(e) => {
-            eprintln!("error: cannot open index {}: {e}", db.display());
+            eprintln!("error: {e}");
             return ExitCode::FAILURE;
         }
     };
