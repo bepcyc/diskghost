@@ -37,7 +37,9 @@ use std::path::{Path, PathBuf};
 use serde::{Deserialize, Serialize};
 
 use crate::index::{Index, Probe, Role};
-use crate::index_report::{abs, compute_groups, filesystem_of, role_rank, Draft, Groups};
+use crate::index_report::{
+    abs, compute_groups, filesystem_of, proof_algos_of, proof_of, role_rank, Draft, Groups,
+};
 use crate::policy::{Distinct, Policy};
 use crate::remote::hex;
 use crate::Progress;
@@ -99,6 +101,8 @@ pub struct PlanGroup {
     /// `blake3`, or `md5` / `sha1` for a group of remote files.
     #[serde(default = "blake3_name")]
     pub algo: String,
+    #[serde(default)]
+    pub proof_algos: Vec<String>,
     pub size: u64,
     /// Confirmed physical copies, offline included.
     pub unique_copies: u64,
@@ -126,6 +130,10 @@ pub struct KeptCopy {
     #[serde(default)]
     pub remote: bool,
     pub why: KeepReason,
+    #[serde(default)]
+    pub proof_algo: Option<String>,
+    #[serde(default)]
+    pub proof_digest: Option<String>,
     /// What the copy looked like (reachable copies only): `apply
     /// --paranoid` compares a target against it byte by byte.
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -164,6 +172,10 @@ pub struct Action {
     /// `remote_skipped`.
     #[serde(default)]
     pub remote: bool,
+    #[serde(default)]
+    pub proof_algo: Option<String>,
+    #[serde(default)]
+    pub proof_digest: Option<String>,
     /// What it must still be, or `apply` leaves it alone.
     pub expect: Expect,
 }
@@ -291,6 +303,15 @@ fn plan_group(c: &Groups, roles: &[Role], policy: &Policy, d: &Draft) -> Option<
     if d.confirmed.len() < 2 {
         return None; // nothing to choose between
     }
+    let proof_algos: Vec<String> = proof_algos_of(&c.phys, &d.confirmed)
+        .iter()
+        .map(|a| a.as_str().into())
+        .collect();
+    let proof_strings = |p: usize| {
+        proof_of(&c.phys[p])
+            .map(|(a, d)| (Some(a.as_str().into()), Some(hex(&d))))
+            .unwrap_or((None, None))
+    };
     let row_loc = |r: usize| c.rows[r].loc;
     let cands: Vec<Cand> = d
         .confirmed
@@ -390,6 +411,7 @@ fn plan_group(c: &Groups, roles: &[Role], policy: &Policy, d: &Draft) -> Option<
         let rep = c.phys[k.p].rows[0];
         let mut n = names(k.p);
         let path = n.remove(0);
+        let (proof_algo, proof_digest) = proof_strings(k.p);
         KeptCopy {
             location_uuid: c.locs[row_loc(rep)].uuid.clone(),
             path,
@@ -398,6 +420,8 @@ fn plan_group(c: &Groups, roles: &[Role], policy: &Policy, d: &Draft) -> Option<
             available: k.available,
             remote: k.remote,
             why,
+            proof_algo,
+            proof_digest,
             expect: c.locs[row_loc(rep)].available.then(|| expect_of(rep)),
         }
     };
@@ -421,6 +445,7 @@ fn plan_group(c: &Groups, roles: &[Role], policy: &Policy, d: &Draft) -> Option<
         } else if let Some(why) = k.pinned {
             out_kept.push(keep(i, why));
         } else {
+            let (proof_algo, proof_digest) = proof_strings(k.p);
             for &r in &c.phys[k.p].rows {
                 let l = row_loc(r);
                 actions.push(Action {
@@ -430,6 +455,8 @@ fn plan_group(c: &Groups, roles: &[Role], policy: &Policy, d: &Draft) -> Option<
                     role: roles[l],
                     path: abs(&c.locs[l].root, &c.rows[r].path),
                     remote: c.locs[l].remote,
+                    proof_algo: proof_algo.clone(),
+                    proof_digest: proof_digest.clone(),
                     expect: expect_of(r),
                 });
             }
@@ -446,6 +473,7 @@ fn plan_group(c: &Groups, roles: &[Role], policy: &Policy, d: &Draft) -> Option<
     }
     Some(PlanGroup {
         algo,
+        proof_algos,
         hash,
         size: d.size,
         unique_copies: unique,
@@ -869,6 +897,9 @@ mod tests {
             "\"mtime_ns\"",
             "\"ino\"",
             "\"full\"",
+            "\"proof_algos\"",
+            "\"proof_algo\"",
+            "\"proof_digest\"",
         ] {
             assert!(text.contains(field), "{field} missing in\n{text}");
         }

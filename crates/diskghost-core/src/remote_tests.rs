@@ -1246,8 +1246,19 @@ fn a_remote_md5_group_is_planned_but_every_action_is_skipped() {
     let g = &plan.groups[0];
     assert_eq!(g.algo, "md5");
     assert_eq!(g.hash.len(), 32);
+    assert_eq!(g.proof_algos, ["md5"]);
     assert!(g.kept[0].remote);
+    assert_eq!(g.kept[0].proof_algo.as_deref(), Some("md5"));
+    assert_eq!(g.kept[0].proof_digest.as_deref(), Some(g.hash.as_str()));
     assert!(g.actions.iter().all(|a| a.remote));
+    assert!(g
+        .actions
+        .iter()
+        .all(|a| a.proof_algo.as_deref() == Some("md5")));
+    assert!(g
+        .actions
+        .iter()
+        .all(|a| a.proof_digest.as_deref() == Some(g.hash.as_str())));
     assert_eq!(plan.summary.actions, 0);
     let path = e.dir.join("plan.json");
     std::fs::write(&path, serde_json::to_vec_pretty(&plan).unwrap()).unwrap();
@@ -1256,6 +1267,48 @@ fn a_remote_md5_group_is_planned_but_every_action_is_skipped() {
         .unwrap();
     assert_eq!(run.count(Status::RemoteSkipped), 1);
     assert_eq!(run.outcomes.len(), 1);
+}
+
+#[test]
+fn a_cross_verified_mixed_group_keeps_per_copy_proof_in_the_plan() {
+    let e = Estate::new("remote-md5-mixed-plan");
+    write(&e.loc("A").join("f.bin"), &content(1));
+    write(&e.loc("A").join("g.bin"), &content(1));
+    e.add("A");
+    let h = FakeHost::linux().with_tools(&["md5sum", "find", "stat"]);
+    h.put("/storage/f.bin", &content(1), T0);
+    e.add_remote(URL, &h).unwrap();
+    let plan = e
+        .with_probe(|p| plan_with(&e.idx, &policy(1), &Progress::default(), p))
+        .unwrap();
+    let g = &plan.groups[0];
+    assert_eq!(g.algo, "blake3");
+    assert_eq!(g.proof_algos, ["blake3", "md5"]);
+    let b3 = blake3::hash(&content(1)).to_hex().to_string();
+    let md5 = hex(&FakeHost::digest("md5sum", &content(1)));
+    let copies = g
+        .kept
+        .iter()
+        .map(|k| (k.remote, k.proof_algo.as_deref(), k.proof_digest.as_deref()))
+        .chain(
+            g.actions
+                .iter()
+                .map(|a| (a.remote, a.proof_algo.as_deref(), a.proof_digest.as_deref())),
+        );
+    let mut saw_local = false;
+    let mut saw_remote = false;
+    for (remote, algo, digest) in copies {
+        if remote {
+            saw_remote = true;
+            assert_eq!(algo, Some("md5"));
+            assert_eq!(digest, Some(md5.as_str()));
+        } else {
+            saw_local = true;
+            assert_eq!(algo, Some("blake3"));
+            assert_eq!(digest, Some(b3.as_str()));
+        }
+    }
+    assert!(saw_local && saw_remote, "{g:#?}");
 }
 
 #[test]

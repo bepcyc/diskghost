@@ -344,6 +344,18 @@ fn mcp_plan_goes_to_the_fixed_plans_dir_and_never_overwrites() {
     assert_eq!(plan["version"], 1);
     assert!(plan["summary"]["actions"].as_u64().unwrap() >= 2, "{plan}");
     assert_eq!(p1["summary"], plan["summary"]);
+    let file_group = &plan["groups"][0];
+    assert_eq!(file_group["proof_algos"], json!(["blake3"]));
+    assert!(file_group["kept"].as_array().unwrap().iter().all(|k| {
+        k["proof_algo"] == "blake3" && k["proof_digest"].as_str().is_some_and(|d| d.len() == 64)
+    }));
+    assert!(file_group["actions"].as_array().unwrap().iter().all(|a| {
+        a["proof_algo"] == "blake3" && a["proof_digest"].as_str().is_some_and(|d| d.len() == 64)
+    }));
+    let returned_group = &p1["groups"][0];
+    assert_eq!(returned_group["proof_algos"], file_group["proof_algos"]);
+    assert_eq!(returned_group["kept"], file_group["kept"]);
+    assert_eq!(returned_group["actions"], file_group["actions"]);
 
     // A second plan is a new file; the first is byte-identical afterwards.
     let before = std::fs::read(&path1).unwrap();

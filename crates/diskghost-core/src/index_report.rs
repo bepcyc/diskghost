@@ -1296,6 +1296,31 @@ fn group_bucket(phys: &[Phys], members: &[usize]) -> Vec<Draft> {
     out
 }
 
+pub(crate) fn proof_of(ph: &Phys) -> Option<(HashAlgo, Vec<u8>)> {
+    if let Some(f) = ph.full {
+        return Some((HashAlgo::Blake3, f.to_vec()));
+    }
+    if let Some((a, d)) = &ph.alt {
+        return Some((*a, d.clone()));
+    }
+    ph.extra.iter().next().map(|(a, d)| (*a, d.clone()))
+}
+
+pub(crate) fn proof_algos_of(phys: &[Phys], confirmed: &[usize]) -> Vec<HashAlgo> {
+    let mut out: Vec<HashAlgo> = confirmed
+        .iter()
+        .filter_map(|&p| proof_of(&phys[p]).map(|(a, _)| a))
+        .collect();
+    out.sort_by_key(|a| {
+        HashAlgo::CHAIN
+            .iter()
+            .position(|x| x == a)
+            .unwrap_or(HashAlgo::CHAIN.len())
+    });
+    out.dedup();
+    out
+}
+
 pub(crate) fn role_rank(r: Role) -> u8 {
     match r {
         Role::Master => 0,
@@ -1332,16 +1357,7 @@ fn render(locs: &[Loc], rows: &[Row], phys: &[Phys], g: &Draft) -> IndexGroup {
     probable.sort_by_key(|&p| names(p)[0].clone());
 
     let keeper = reachable.first().copied();
-    let proof = |p: usize| -> Option<(HashAlgo, String)> {
-        let ph = &phys[p];
-        if let Some(f) = ph.full {
-            return Some((HashAlgo::Blake3, hex(&f)));
-        }
-        if let Some((a, d)) = &ph.alt {
-            return Some((*a, hex(d)));
-        }
-        ph.extra.iter().next().map(|(a, d)| (*a, hex(d)))
-    };
+    let proof = |p: usize| proof_of(&phys[p]).map(|(a, d)| (a, hex(&d)));
     let copy = |p: usize, probable: bool, suggest: Option<Suggest>| {
         let mut n = names(p);
         let path = n.remove(0);
@@ -1380,18 +1396,7 @@ fn render(locs: &[Loc], rows: &[Row], phys: &[Phys], g: &Draft) -> IndexGroup {
         .iter()
         .filter(|&&p| !phys[p].remote && keeper != Some(p))
         .count() as u64;
-    let mut proof_algos: Vec<HashAlgo> = g
-        .confirmed
-        .iter()
-        .filter_map(|&p| proof(p).map(|(a, _)| a))
-        .collect();
-    proof_algos.sort_by_key(|a| {
-        HashAlgo::CHAIN
-            .iter()
-            .position(|x| x == a)
-            .unwrap_or(HashAlgo::CHAIN.len())
-    });
-    proof_algos.dedup();
+    let proof_algos = proof_algos_of(phys, &g.confirmed);
     let b3hex = |h: [u8; 32]| blake3::Hash::from(h).to_hex().to_string();
     let (algo, hash) = match (&g.full, &g.alt) {
         (Some(f), _) => (HashAlgo::Blake3, Some(b3hex(*f))),
