@@ -1214,8 +1214,12 @@ mod unix {
         std::fs::write(
             &script,
             "#!/bin/sh\n\
-             if [ \"$1\" = connect ]; then exit 0; fi\n\
+             if [ \"$1\" = connect ]; then\n\
+               if [ -e \"$FAKE_ADB_DOWN\" ]; then echo \"adb: unable to connect\" >&2; exit 1; fi\n\
+               exit 0\n\
+             fi\n\
              if [ \"$1\" = \"-s\" ] && [ \"$3\" = shell ]; then\n\
+               if [ -e \"$FAKE_ADB_DOWN\" ]; then echo \"adb: device '$2' not found\" >&2; exit 1; fi\n\
                cmd=$4\n\
                exec sh -c \"$cmd\"\n\
              fi\n\
@@ -1237,6 +1241,7 @@ mod unix {
             .env("DISKGHOST_SSH", d.join("fake-ssh"))
             .env("DISKGHOST_ADB", d.join("fake-adb"))
             .env("FAKE_SSH_DOWN", d.join("host-down"))
+            .env("FAKE_ADB_DOWN", d.join("adb-down"))
             .args(args)
             .output()
             .expect("run diskghost")
@@ -1598,6 +1603,29 @@ mod unix {
         );
         let r: serde_json::Value = serde_json::from_slice(&out.stdout).unwrap();
         assert_eq!(r["groups"].as_array().unwrap().len(), 1, "{r:#}");
+
+        // The exact canonical scan root is enough coverage evidence. With the
+        // host down, positional dupes still reaches the estate-wide indexed
+        // report instead of failing while trying to re-prove what is indexed.
+        std::fs::write(d.join("host-down"), b"").unwrap();
+        let out = remote_cmd(
+            &d,
+            &[
+                "dupes", "--db", db_arg, "--min-mb", "0", "--json", "--agent", "never", &url,
+            ],
+        );
+        assert!(
+            out.status.success(),
+            "offline exact indexed target must still report: {}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+        let err = String::from_utf8_lossy(&out.stderr);
+        assert!(
+            err.is_empty(),
+            "successful --json output must keep stderr empty: {err}"
+        );
+        let r: serde_json::Value = serde_json::from_slice(&out.stdout).unwrap();
+        assert_eq!(r["groups"].as_array().unwrap().len(), 1, "{r:#}");
         std::fs::remove_dir_all(&d).ok();
     }
 
@@ -1676,7 +1704,7 @@ mod unix {
         let same: Vec<u8> = (0..50_000u32).map(|i| (i % 251) as u8).collect();
         std::fs::write(remote.join("shared.bin"), &same).unwrap();
         std::fs::write(local.join("shared.bin"), &same).unwrap();
-        let url = format!("adb://emulator-5554/{}", remote.display());
+        let url = format!("adb://192.0.2.1:5555/{}", remote.display());
         let db = d.join("index.db");
         let db_arg = db.to_str().unwrap();
 
@@ -1706,11 +1734,87 @@ mod unix {
             r["locations"].as_array().unwrap().iter().any(|l| {
                 l["uuid"]
                     .as_str()
-                    .is_some_and(|u| u.starts_with("adb://emulator-5554/"))
+                    .is_some_and(|u| u.starts_with("adb://192.0.2.1:5555/"))
             }),
             "{r:#}"
         );
         assert!(r["unverifiable"].as_array().unwrap().is_empty(), "{r:#}");
+
+        // Exact coverage is checked before even `adb connect`: an indexed
+        // target remains useful as estate-wide evidence when the device is away.
+        std::fs::write(d.join("adb-down"), b"").unwrap();
+        let out = remote_cmd(
+            &d,
+            &["dupes", "--db", db_arg, "--min-mb", "0", "--json", &url],
+        );
+        assert!(
+            out.status.success(),
+            "offline exact adb target must still report: {}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+        assert!(
+            out.stderr.is_empty(),
+            "successful --json output must keep stderr empty: {}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+        let r: serde_json::Value = serde_json::from_slice(&out.stdout).unwrap();
+        assert_eq!(r["groups"].as_array().unwrap().len(), 1, "{r:#}");
+        std::fs::remove_dir_all(&d).ok();
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn dupes_of_an_exact_adb_target_reports_when_device_shell_is_offline() {
+        let d = scratch("dupes-adb-shell-offline");
+        fake_adb(&d);
+        let remote = std::fs::canonicalize(&d).unwrap().join("remote");
+        let local = d.join("local");
+        std::fs::create_dir_all(&remote).unwrap();
+        std::fs::create_dir_all(&local).unwrap();
+        let same: Vec<u8> = (0..50_000u32).map(|i| (i % 251) as u8).collect();
+        std::fs::write(remote.join("shared.bin"), &same).unwrap();
+        std::fs::write(local.join("shared.bin"), &same).unwrap();
+        // A serial without host:port does not run `adb connect`; the offline
+        // failure arrives from the shell probe itself.
+        let url = format!("adb://emulator-5554/{}", remote.display());
+        let db = d.join("index.db");
+        let db_arg = db.to_str().unwrap();
+        let out = remote_cmd(
+            &d,
+            &["index", "--db", db_arg, "add", local.to_str().unwrap()],
+        );
+        assert!(
+            out.status.success(),
+            "{}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+        let out = remote_cmd(
+            &d,
+            &["dupes", "--db", db_arg, "--min-mb", "0", "--json", &url],
+        );
+        assert!(
+            out.status.success(),
+            "{}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+
+        std::fs::write(d.join("adb-down"), b"").unwrap();
+        let out = remote_cmd(
+            &d,
+            &["dupes", "--db", db_arg, "--min-mb", "0", "--json", &url],
+        );
+        assert!(
+            out.status.success(),
+            "offline exact adb target must still report: {}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+        assert!(
+            out.stderr.is_empty(),
+            "successful --json output must keep stderr empty: {}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+        let r: serde_json::Value = serde_json::from_slice(&out.stdout).unwrap();
+        assert_eq!(r["groups"].as_array().unwrap().len(), 1, "{r:#}");
         std::fs::remove_dir_all(&d).ok();
     }
 

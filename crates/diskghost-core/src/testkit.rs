@@ -465,6 +465,9 @@ pub(crate) struct FakeHost {
     /// Mountpoint of the filesystem holding every folder; `None`: neither
     /// `stat -c %m` nor `df -P` tells it.
     pub(crate) mount: Option<String>,
+    /// Nested mountpoints: mountpoint → (fsid, fstype). They let a test
+    /// model the boundary `find -xdev` obeys without touching a real mount.
+    pub(crate) nested_mounts: BTreeMap<String, (String, String)>,
     pub(crate) files: Mutex<BTreeMap<String, FakeFile>>,
     pub(crate) dirs: Mutex<BTreeSet<String>>,
     pub(crate) down: AtomicBool,
@@ -502,6 +505,7 @@ impl FakeHost {
             fsid: Some("a1b2c3d4".into()),
             fstype: Some("ext2/ext3".into()),
             mount: Some("/".into()),
+            nested_mounts: BTreeMap::new(),
             files: Mutex::new(BTreeMap::new()),
             dirs: Mutex::new(["/".to_string(), "/home".into(), "/home/u".into()].into()),
             down: AtomicBool::new(false),
@@ -533,6 +537,13 @@ impl FakeHost {
     /// The mountpoint the host reports (`None`: it tells none).
     pub(crate) fn with_mount(mut self, mount: Option<&str>) -> FakeHost {
         self.mount = mount.map(str::to_string);
+        self
+    }
+
+    /// Add a nested filesystem boundary at `mount` with its own fsid.
+    pub(crate) fn with_nested_mount(mut self, mount: &str, fsid: &str) -> FakeHost {
+        self.nested_mounts
+            .insert(mount.to_string(), (fsid.to_string(), "tmpfs".to_string()));
         self
     }
 
@@ -639,6 +650,33 @@ impl FakeHost {
         }
     }
 
+    /// The filesystem (fsid, mountpoint, fstype) holding a canonical path:
+    /// the longest recorded mountpoint that contains it.
+    fn filesystem_at(&self, path: &str) -> (Option<String>, Option<String>, Option<String>) {
+        fn within(path: &str, root: &str) -> bool {
+            root == "/" || path == root || path.starts_with(&format!("{root}/"))
+        }
+        // The host's default filesystem id applies even when its mountpoint
+        // is unknown or not a prefix of the resolved folder (both are real
+        // resolution outcomes); nested entries override it below their
+        // mountpoint. The mountpoint itself is reported only when it
+        // contains the path, exactly as `resolve_root` filters it.
+        let base_mount = self.mount.as_ref().filter(|m| within(path, m)).cloned();
+        let base_len = base_mount.as_ref().map_or(0, String::len);
+        let mut best = (self.fsid.clone(), base_mount, self.fstype.clone(), base_len);
+        for (mount, (fsid, fstype)) in &self.nested_mounts {
+            if within(path, mount) && mount.len() > best.3 {
+                best = (
+                    Some(fsid.clone()),
+                    Some(mount.clone()),
+                    Some(fstype.clone()),
+                    mount.len(),
+                );
+            }
+        }
+        (best.0, best.1, best.2)
+    }
+
     fn under<'f>(
         files: &'f BTreeMap<String, FakeFile>,
         root: &'f str,
@@ -701,16 +739,17 @@ impl RemoteExec for FakeHost {
                 if !self.dirs.lock().unwrap().contains(&root) {
                     return fail(3, "sh: cd: can't cd to it");
                 }
-                let fs = match (*flavor, &self.fsid) {
+                let (fsid, mountpoint, fstype) = self.filesystem_at(&root);
+                let fs = match (*flavor, &fsid) {
                     ("gnu", Some(id)) => format!(
                         "{id} {}",
-                        self.fstype.clone().unwrap_or_else(|| "ext2/ext3".into())
+                        fstype.clone().unwrap_or_else(|| "ext2/ext3".into())
                     ),
                     ("bsd", _) => "66".to_string(),
                     _ => String::new(),
                 };
                 // GNU `stat -c %m`; otherwise the last line of `df -P`.
-                let mount = match (*flavor, &self.mount) {
+                let mount = match (*flavor, &mountpoint) {
                     ("gnu", Some(m)) => format!("mount {m}"),
                     (_, Some(m)) => format!("df /dev/fake0 1000 500 500 50% {m}"),
                     (_, None) => "df ".to_string(),
@@ -724,7 +763,10 @@ impl RemoteExec for FakeHost {
                 assert_eq!(*fmt, PRINTF_FORMAT);
                 let files = self.files.lock().unwrap();
                 let mut o = Vec::new();
-                for (p, f) in FakeHost::under(&files, root) {
+                let root_fs = self.filesystem_at(root).1;
+                for (p, f) in FakeHost::under(&files, root)
+                    .filter(|(p, _)| self.filesystem_at(p).1 == root_fs)
+                {
                     let (s, ns) = (f.mtime_ns / 1_000_000_000, f.mtime_ns % 1_000_000_000);
                     o.extend(
                         format!("{}\t{s}.{ns:09}0\t{}\t{p}", f.content.len(), f.ino).as_bytes(),
@@ -740,7 +782,10 @@ impl RemoteExec for FakeHost {
             ["find", root, "-xdev", "-type", "f", "-print0"] => {
                 let files = self.files.lock().unwrap();
                 let mut o = Vec::new();
-                for (p, _) in FakeHost::under(&files, root) {
+                let root_fs = self.filesystem_at(root).1;
+                for (p, _) in FakeHost::under(&files, root)
+                    .filter(|(p, _)| self.filesystem_at(p).1 == root_fs)
+                {
                     o.extend(p.as_bytes());
                     o.push(0);
                 }

@@ -1020,6 +1020,113 @@ fn two_folders_of_one_remote_filesystem_share_one_location_like_a_volume() {
 }
 
 #[test]
+fn unless_covered_respects_a_nested_remote_mount_and_exact_offline_roots() {
+    let e = Estate::new("remote-covered-nested-mount");
+    let h = FakeHost::linux()
+        .with_mount(Some("/dev"))
+        .with_nested_mount("/dev/shm", "beefc0de");
+    h.put("/dev/parent/outer.bin", &content(1), T0);
+    h.put("/dev/parent/sub/inner.bin", &content(1), T0);
+    h.put("/dev/shm/target/shared.bin", &content(2), T0);
+
+    // `/dev` is one filesystem. Its `find -xdev` scan cannot enter the
+    // tmpfs mounted at `/dev/shm`, however closely the paths nest.
+    let outer = e.add_remote("ssh://dg-test//dev/parent", &h).unwrap();
+    assert_eq!(outer.uuid, UUID);
+    assert_eq!(scan_roots_of(&e, UUID), ["parent"]);
+    assert_eq!(
+        remote_rows(&e, UUID)
+            .iter()
+            .map(|row| row.0.as_str())
+            .collect::<Vec<_>>(),
+        ["parent/outer.bin", "parent/sub/inner.bin"]
+    );
+
+    // A descendant on that same filesystem is covered by the recorded
+    // mountpoint-relative scan root: no second scan is started.
+    let finds_before = h.count(|c| c.first().map(String::as_str) == Some("find"));
+    let child = crate::index::remote_scan_unless_covered_with(
+        &e.idx,
+        "ssh://dg-test//dev/parent/sub",
+        &h,
+        AgentMode::Never,
+        None,
+        &Progress::default(),
+    )
+    .unwrap();
+    assert!(matches!(
+        child,
+        crate::index::RemoteIndexOutcome::AlreadyCovered { ref uuid } if uuid == UUID
+    ));
+    assert_eq!(
+        h.count(|c| c.first().map(String::as_str) == Some("find")),
+        finds_before,
+        "covered same-filesystem descendant was scanned again"
+    );
+
+    // The nested tmpfs target is not covered by the `/dev/parent` scan
+    // root: the first conditional scan must really scan it as another
+    // remote filesystem.
+    let target = "ssh://dg-test//dev/shm/target";
+    let first = crate::index::remote_scan_unless_covered_with(
+        &e.idx,
+        target,
+        &h,
+        AgentMode::Never,
+        None,
+        &Progress::default(),
+    )
+    .unwrap();
+    let nested_uuid = "ssh://dg-test/beefc0de";
+    match first {
+        crate::index::RemoteIndexOutcome::Indexed(scan) => {
+            assert_eq!(scan.uuid, nested_uuid);
+            assert_eq!(scan.root, PathBuf::from("/dev/shm"));
+        }
+        crate::index::RemoteIndexOutcome::AlreadyCovered { uuid } => {
+            panic!("nested mount was wrongly covered by {uuid}")
+        }
+    }
+    assert_eq!(scan_roots_of(&e, nested_uuid), ["target"]);
+    assert_eq!(
+        remote_rows(&e, nested_uuid)
+            .iter()
+            .map(|row| row.0.as_str())
+            .collect::<Vec<_>>(),
+        ["target/shared.bin"]
+    );
+
+    // Once that exact canonical scan root is recorded, a host that cannot
+    // be reached still yields the estate-wide indexed evidence. The probe is
+    // attempted first (an online remount must not be hidden), but no scan is
+    // started after the transport failure.
+    h.down.store(true, std::sync::atomic::Ordering::SeqCst);
+    let finds_before = h.count(|c| c.first().map(String::as_str) == Some("find"));
+    let offline = crate::index::remote_scan_unless_covered_with(
+        &e.idx,
+        target,
+        &h,
+        AgentMode::Never,
+        None,
+        &Progress::default(),
+    )
+    .unwrap();
+    assert_eq!(
+        h.count(|c| c.first().map(String::as_str) == Some("find")),
+        finds_before,
+        "offline exact root was scanned again"
+    );
+    match offline {
+        crate::index::RemoteIndexOutcome::AlreadyCovered { uuid } => {
+            assert_eq!(uuid, nested_uuid)
+        }
+        crate::index::RemoteIndexOutcome::Indexed(_) => {
+            panic!("an offline exact scan root was scanned again")
+        }
+    }
+}
+
+#[test]
 fn a_tiny_remote_scan_in_a_large_location_does_not_scan_the_backlog() {
     use std::sync::atomic::{AtomicUsize, Ordering as AtomicOrdering};
     use std::sync::Arc;

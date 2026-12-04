@@ -454,6 +454,21 @@ pub struct ScanSummary {
     pub agent_note: Option<String>,
 }
 
+/// What [`index_remote_unless_covered`] did: the target's volume and scan
+/// scope were already in the persistent index, or the remote scan ran now.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+#[serde(tag = "status", rename_all = "snake_case")]
+pub enum RemoteIndexOutcome {
+    /// The exact folder, or a folder inside a recorded scan root of the same
+    /// remote filesystem, is already indexed. No file is re-read.
+    AlreadyCovered {
+        /// The location (volume) covering the target.
+        uuid: String,
+    },
+    /// The target was not covered; this scan indexed it.
+    Indexed(Box<ScanSummary>),
+}
+
 /// [`Index::find_files`] page size when the caller names none.
 pub const FIND_DEFAULT_LIMIT: usize = 200;
 /// The largest page [`Index::find_files`] callers may ask for.
@@ -1246,29 +1261,62 @@ pub fn index_remote_using(
     remote_scan_with(idx, url, &x, mode, bin, progress)
 }
 
-/// [`index_remote`] running its commands through `x`.
-pub(crate) fn remote_scan_with(
+/// Index a remote folder only when the persistent index does not already
+/// cover it. Coverage is decided on the remote filesystem identity and the
+/// canonical mountpoint-relative scan roots — never by lexical path prefix
+/// alone, which would wrongly cross a nested mount (`find -xdev` does not).
+/// An exact recorded scan root remains usable when the transport cannot be
+/// reached, so its stale/offline copies still participate in the estate-wide
+/// report. A reachable host is still resolved first; anything needing
+/// canonicalization or a descendant check requires that resolution.
+pub fn index_remote_unless_covered(
     idx: &Index,
     url: &str,
-    x: &dyn crate::remote::RemoteExec,
+    mode: crate::remote::AgentMode,
+    progress: &Progress,
+) -> io::Result<RemoteIndexOutcome> {
+    // The binary is read only when it may be uploaded.
+    let bin = match mode {
+        crate::remote::AgentMode::Auto => crate::remote::AgentBinary::current(),
+        crate::remote::AgentMode::Never => None,
+    };
+    index_remote_using_unless_covered(idx, url, mode, bin.as_ref(), progress)
+}
+
+/// [`index_remote_unless_covered`] offering `bin` as the agent, mirroring
+/// [`index_remote_using`] for front-ends that ship the CLI as a sidecar.
+pub fn index_remote_using_unless_covered(
+    idx: &Index,
+    url: &str,
     mode: crate::remote::AgentMode,
     bin: Option<&crate::remote::AgentBinary>,
     progress: &Progress,
-) -> io::Result<ScanSummary> {
-    // Everything the host is asked before the index changes: an
-    // unreachable or unusable host records nothing.
-    let opened = crate::remote::open_remote(url, x, mode, bin)?;
-    let (scheme, host, rr, cow) = (
-        opened.scheme.clone(),
-        opened.host.clone(),
-        opened.rr.clone(),
-        opened.cow,
-    );
-    let (algo, transport) = (opened.algo(), opened.transport());
-    let agent_note = opened.agent_note.clone();
-    // A filesystem with its mountpoint, like a local volume; else the
-    // folder alone. `base` is the `root` column, `prefix` the scan root.
-    let (uuid, base, prefix) = match (&rr.fsid, &rr.mount) {
+) -> io::Result<RemoteIndexOutcome> {
+    // `adb connect` happens already while constructing the executor. When
+    // that transport cannot be reached, an exact recorded scan root is still
+    // enough to use its indexed evidence; any other error remains fatal.
+    let x = match crate::remote::RealExec::for_url(url) {
+        Ok(x) => x,
+        Err(e) if remote_transport_unreachable(&e) => {
+            if let Some(uuid) = exact_remote_scan_root(idx, url)? {
+                return Ok(RemoteIndexOutcome::AlreadyCovered { uuid });
+            }
+            return Err(e);
+        }
+        Err(e) => return Err(e),
+    };
+    remote_scan_unless_covered_with(idx, url, &x, mode, bin, progress)
+}
+
+/// The location uuid, volume root and scan-root prefix that indexing a
+/// resolved remote root records. Keeping this in one place is what makes the
+/// coverage question answer the same filesystem boundary as the scan itself.
+fn remote_volume_parts(
+    scheme: &str,
+    host: &str,
+    rr: &crate::remote::RemoteRoot,
+) -> (String, String, String) {
+    match (&rr.fsid, &rr.mount) {
         (Some(id), Some(mount)) => {
             // resolve_root checked that `mount` is a path prefix of root.
             let prefix = rr
@@ -1284,7 +1332,151 @@ pub(crate) fn remote_scan_with(
             rr.root.clone(),
             String::new(),
         ),
+    }
+}
+
+/// Whether mountpoint-relative `scan_root` covers mountpoint-relative
+/// `target` in whole path components. Both are canonical; `''` is the volume
+/// root.
+fn scan_root_covers(scan_root: &str, target: &str) -> bool {
+    scan_root.is_empty()
+        || target == scan_root
+        || target
+            .strip_prefix(scan_root)
+            .is_some_and(|rest| rest.starts_with('/'))
+}
+
+/// Whether location `uuid` exists and one of its scan roots covers the
+/// mountpoint-relative target prefix. Because the uuid names the remote
+/// filesystem, a nested mount cannot satisfy this test merely by sharing a
+/// path prefix.
+fn remote_scan_scope_covered(conn: &Connection, uuid: &str, prefix: &str) -> io::Result<bool> {
+    let loc: Option<i64> = conn
+        .query_row("SELECT id FROM locations WHERE uuid = ?1", [uuid], |r| {
+            r.get(0)
+        })
+        .optional()
+        .map_err(db_err)?;
+    let Some(loc) = loc else {
+        return Ok(false);
     };
+    Ok(scan_roots(conn, loc)?
+        .iter()
+        .any(|root| scan_root_covers(root, prefix)))
+}
+
+/// Whether opening the transport failed before any remote command could
+/// answer. Only this kind of failure may fall back to exact indexed evidence:
+/// a missing folder, a refused shell or malformed answer must stay an error.
+fn remote_transport_unreachable(e: &io::Error) -> bool {
+    matches!(
+        e.kind(),
+        io::ErrorKind::NotConnected | io::ErrorKind::ConnectionRefused | io::ErrorKind::TimedOut
+    )
+}
+
+/// The exact absolute form of a scan root already recorded for this host.
+/// This deliberately does not treat descendants as covered: a descendant can
+/// be a nested mount, which only a live filesystem resolution can rule out.
+fn exact_remote_scan_root(idx: &Index, url: &str) -> io::Result<Option<String>> {
+    let (scheme, host, target) = crate::remote::parse_remote_url(url)
+        .map_err(|e| io::Error::new(io::ErrorKind::InvalidInput, e))?;
+    if !target.starts_with('/') {
+        return Ok(None);
+    }
+    let target = target.trim_end_matches('/');
+    let target = if target.is_empty() { "/" } else { target };
+    let wanted_host = format!("{scheme}://{host}");
+    let mut st = idx
+        .conn
+        .prepare("SELECT id, uuid, root FROM locations WHERE host = ?1")
+        .map_err(db_err)?;
+    let rows = st
+        .query_map([wanted_host], |r| {
+            Ok((
+                r.get::<_, i64>(0)?,
+                r.get::<_, String>(1)?,
+                r.get::<_, String>(2)?,
+            ))
+        })
+        .map_err(db_err)?;
+    for row in rows {
+        let (id, uuid, root) = row.map_err(db_err)?;
+        for rel in scan_roots(&idx.conn, id)? {
+            let abs = crate::remote::join_remote(&root, &rel);
+            let abs = abs.trim_end_matches('/');
+            let abs = if abs.is_empty() { "/" } else { abs };
+            if abs == target {
+                return Ok(Some(uuid));
+            }
+        }
+    }
+    Ok(None)
+}
+
+/// [`index_remote_unless_covered`] running its commands through `x`.
+pub(crate) fn remote_scan_unless_covered_with(
+    idx: &Index,
+    url: &str,
+    x: &dyn crate::remote::RemoteExec,
+    mode: crate::remote::AgentMode,
+    bin: Option<&crate::remote::AgentBinary>,
+    progress: &Progress,
+) -> io::Result<RemoteIndexOutcome> {
+    // Everything the host is asked before the index changes: an unreachable
+    // host records nothing, but exact indexed evidence can still be reported.
+    // Online targets are always resolved first, so a remount or changed
+    // filesystem identity is not hidden by the offline fallback.
+    let opened = match crate::remote::open_remote(url, x, mode, bin) {
+        Ok(opened) => opened,
+        Err(e) if remote_transport_unreachable(&e) => {
+            if let Some(uuid) = exact_remote_scan_root(idx, url)? {
+                return Ok(RemoteIndexOutcome::AlreadyCovered { uuid });
+            }
+            return Err(e);
+        }
+        Err(e) => return Err(e),
+    };
+    let (uuid, _, prefix) = remote_volume_parts(&opened.scheme, &opened.host, &opened.rr);
+    if remote_scan_scope_covered(&idx.conn, &uuid, &prefix)? {
+        return Ok(RemoteIndexOutcome::AlreadyCovered { uuid });
+    }
+    scan_opened_remote(idx, &opened, progress).map(|s| RemoteIndexOutcome::Indexed(Box::new(s)))
+}
+
+/// [`index_remote`] running its commands through `x`.
+pub(crate) fn remote_scan_with(
+    idx: &Index,
+    url: &str,
+    x: &dyn crate::remote::RemoteExec,
+    mode: crate::remote::AgentMode,
+    bin: Option<&crate::remote::AgentBinary>,
+    progress: &Progress,
+) -> io::Result<ScanSummary> {
+    // Everything the host is asked before the index changes: an
+    // unreachable or unusable host records nothing.
+    let opened = crate::remote::open_remote(url, x, mode, bin)?;
+    scan_opened_remote(idx, &opened, progress)
+}
+
+/// Scan an already opened remote target. The caller decides whether the
+/// target needs scanning; this function always records a fresh scan.
+fn scan_opened_remote(
+    idx: &Index,
+    opened: &crate::remote::Opened<'_>,
+    progress: &Progress,
+) -> io::Result<ScanSummary> {
+    let (scheme, host, rr, cow) = (
+        opened.scheme.clone(),
+        opened.host.clone(),
+        opened.rr.clone(),
+        opened.cow,
+    );
+    let (algo, transport) = (opened.algo(), opened.transport());
+    let agent_note = opened.agent_note.clone();
+    // A filesystem with its mountpoint, like a local volume; else the
+    // folder alone. `base` is the `root` column, `prefix` the scan root.
+    let (uuid, base, prefix) = remote_volume_parts(&scheme, &host, &rr);
     let mut listing = opened.enumerate(progress)?;
     if !prefix.is_empty() {
         for f in &mut listing.files {

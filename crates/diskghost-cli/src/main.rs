@@ -12,17 +12,18 @@ use std::sync::Arc;
 mod mcp;
 
 use clap::{Args, Parser, Subcommand, ValueEnum};
-use diskghost_core::remote::{canonical_path, parse_remote_url, AgentMode, RealExec};
+use diskghost_core::remote::{parse_remote_url, AgentMode};
 use diskghost_core::{
     apply as apply_plan, journal_path, make_plan, undo as undo_journal, ApplyOptions, Plan, Policy,
     RunReport, Status,
 };
 use diskghost_core::{
     diff, find_duplicates_cached, format_timestamp, human_delta, human_size, index_dupes,
-    index_remote, index_scan, phase, reclaim, remote_listing, remove_path, validate_globs,
-    validate_host, DiffReport, DupGroup, HashCache, Index, IndexDupesReport, IndexReportOptions,
-    LocationStatus, Options, Progress, ReclaimAction, ReclaimReport, RemoveMode, RemoveReport,
-    Role, ScanReport, ScanSummary, ScanTree, Snapshot, Suggest, CHECKPOINT_INTERVAL,
+    index_remote, index_remote_unless_covered, index_scan, phase, reclaim, remote_listing,
+    remove_path, validate_globs, validate_host, DiffReport, DupGroup, HashCache, Index,
+    IndexDupesReport, IndexReportOptions, LocationStatus, Options, Progress, ReclaimAction,
+    ReclaimReport, RemoveMode, RemoveReport, Role, ScanReport, ScanSummary, ScanTree, Snapshot,
+    Suggest, CHECKPOINT_INTERVAL,
 };
 use serde::Serialize;
 
@@ -618,8 +619,8 @@ fn main() -> ExitCode {
                 return ExitCode::FAILURE;
             };
             if let Some(url) = ssh_url(&path).map(str::to_string) {
-                let remote_path = match parse_remote_url(&url) {
-                    Ok((_, _, path)) => path,
+                let (scheme, host, remote_path) = match parse_remote_url(&url) {
+                    Ok(parts) => parts,
                     Err(e) => {
                         eprintln!("error: {e}");
                         return ExitCode::FAILURE;
@@ -650,14 +651,6 @@ fn main() -> ExitCode {
                     );
                     return ExitCode::FAILURE;
                 }
-                let canonical =
-                    match RealExec::for_url(&url).and_then(|x| canonical_path(&x, &remote_path)) {
-                        Ok(path) => path,
-                        Err(e) => {
-                            eprintln!("error: resolving {url}: {e}");
-                            return ExitCode::FAILURE;
-                        }
-                    };
                 let (db, idx) = match open_index_db(db) {
                     Ok(v) => v,
                     Err(e) => {
@@ -665,30 +658,28 @@ fn main() -> ExitCode {
                         return ExitCode::FAILURE;
                     }
                 };
-                let indexed = match remote_target_indexed(&idx, &url, &canonical) {
-                    Ok(v) => v,
+                let outcome = with_progress(|p| {
+                    index_remote_unless_covered(
+                        &idx,
+                        &url,
+                        agent.unwrap_or(AgentArg::Auto).into(),
+                        p,
+                    )
+                });
+                let outcome = match outcome {
+                    Ok(o) => o,
                     Err(e) => {
-                        eprintln!("error: reading the index for {url}: {e}");
+                        eprintln!("error: indexing {url}: {e}");
                         return ExitCode::FAILURE;
                     }
                 };
-                if !indexed {
-                    let scanned = with_progress(|p| {
-                        index_remote(&idx, &url, agent.unwrap_or(AgentArg::Auto).into(), p)
-                    })
-                    .and_then(|s| {
-                        let (scheme, host, _) = parse_remote_url(&url)
-                            .unwrap_or_else(|_| ("ssh".to_string(), String::new(), String::new()));
-                        idx.configure(&s.uuid, None, &format!("{scheme}://{host}"))
-                            .map(|()| s)
-                    });
-                    let scanned = match scanned {
-                        Ok(s) => s,
-                        Err(e) => {
-                            eprintln!("error: indexing {url}: {e}");
-                            return ExitCode::FAILURE;
-                        }
-                    };
+                if let diskghost_core::RemoteIndexOutcome::Indexed(scanned) = outcome {
+                    if let Err(e) =
+                        idx.configure(&scanned.uuid, None, &format!("{scheme}://{host}"))
+                    {
+                        eprintln!("error: reading the index for {url}: {e}");
+                        return ExitCode::FAILURE;
+                    }
                     if !cli.json {
                         if let Some(n) = &scanned.agent_note {
                             eprintln!(
@@ -1026,41 +1017,6 @@ fn finish_run(json: bool, r: &RunReport, what: &str) -> ExitCode {
     } else {
         ExitCode::SUCCESS
     }
-}
-
-/// Whether the persistent index already has a scan root covering the remote
-/// target's canonical absolute path on exactly that ssh/adb host. This mirrors
-/// the GUI: an already indexed target goes straight to the estate-wide report,
-/// while an unindexed one is indexed first.
-fn remote_target_indexed(idx: &Index, url: &str, target: &str) -> std::io::Result<bool> {
-    let (scheme, host, _) = parse_remote_url(url)
-        .map_err(|e| std::io::Error::new(std::io::ErrorKind::InvalidInput, e))?;
-    let target = target.trim_end_matches('/');
-    let target = if target.is_empty() { "/" } else { target };
-    let wanted_host = format!("{scheme}://{host}");
-    for location in idx.status_without_remote_probe()? {
-        if location.host != wanted_host {
-            continue;
-        }
-        let roots = if location.roots.is_empty() {
-            vec![location.root]
-        } else {
-            location.roots
-        };
-        if roots.iter().any(|root| remote_path_under(target, root)) {
-            return Ok(true);
-        }
-    }
-    Ok(false)
-}
-
-fn remote_path_under(path: &str, root: &Path) -> bool {
-    let Some(root) = root.to_str() else {
-        return false;
-    };
-    let root = root.trim_end_matches('/');
-    let root = if root.is_empty() { "/" } else { root };
-    root == "/" || path == root || path.starts_with(&format!("{root}/"))
 }
 
 fn open_index_db(db: Option<PathBuf>) -> Result<(PathBuf, Index), String> {

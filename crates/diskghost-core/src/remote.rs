@@ -330,14 +330,33 @@ impl AdbExec {
     }
 }
 
+/// adb reports a missing/offline device as exit 1, not with a transport
+/// status of its own. Normalize exactly those adb-client errors to the
+/// transport-failure code `run` already understands; a remote command's own
+/// failure keeps its real status.
+fn adb_exec_out(stdout: Vec<u8>, stderr: Vec<u8>, code: i32) -> ExecOut {
+    let err = String::from_utf8_lossy(&stderr).trim().to_lowercase();
+    let transport = code != 0
+        && (err.starts_with("adb: device ")
+            || err.starts_with("error: device ")
+            || err.starts_with("error: no devices")
+            || err.starts_with("error: cannot connect to daemon")
+            || err == "error: closed");
+    ExecOut {
+        stdout,
+        stderr,
+        code: if transport { 255 } else { code },
+    }
+}
+
 impl RemoteExec for AdbExec {
     fn exec(&self, argv: &[&str]) -> io::Result<ExecOut> {
         let out = self.command(argv).stdin(Stdio::null()).output()?;
-        Ok(ExecOut {
-            stdout: out.stdout,
-            stderr: out.stderr,
-            code: out.status.code().unwrap_or(-1),
-        })
+        Ok(adb_exec_out(
+            out.stdout,
+            out.stderr,
+            out.status.code().unwrap_or(-1),
+        ))
     }
 
     fn exec_stdin(&self, argv: &[&str], input: &[u8]) -> io::Result<ExecOut> {
@@ -357,11 +376,11 @@ impl RemoteExec for AdbExec {
             let _ = writer.join();
             out
         })?;
-        Ok(ExecOut {
-            stdout: out.stdout,
-            stderr: out.stderr,
-            code: out.status.code().unwrap_or(-1),
-        })
+        Ok(adb_exec_out(
+            out.stdout,
+            out.stderr,
+            out.status.code().unwrap_or(-1),
+        ))
     }
 
     fn exec_live(
@@ -420,11 +439,11 @@ impl RemoteExec for AdbExec {
         });
         res?;
         let status = child.wait()?;
-        Ok(ExecOut {
-            stdout: stdout_bytes,
-            stderr: stderr_bytes,
-            code: status.code().unwrap_or(-1),
-        })
+        Ok(adb_exec_out(
+            stdout_bytes,
+            stderr_bytes,
+            status.code().unwrap_or(-1),
+        ))
     }
 }
 
@@ -793,14 +812,6 @@ pub struct RemoteRoot {
     /// The mountpoint of the root's filesystem; `None` when the host told
     /// none, or one that is not a path prefix of `root`.
     pub mount: Option<String>,
-}
-
-/// Canonicalise a remote folder exactly as an indexing scan sees it (`cd` +
-/// `pwd -P`), without asking for filesystem metadata. This one shell call is
-/// enough for callers that must compare the target with recorded scan roots:
-/// lexical guesses are wrong for `.` / `..` and symlinks.
-pub fn canonical_path(x: &dyn RemoteExec, path: &str) -> io::Result<String> {
-    resolve_root_flavor(x, path, "none").map(|rr| rr.root)
 }
 
 pub fn resolve_root(x: &dyn RemoteExec, caps: &Capabilities, path: &str) -> io::Result<RemoteRoot> {
