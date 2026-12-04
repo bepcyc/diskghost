@@ -7,11 +7,11 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, RwLock};
 
 use diskghost_core::{
-    diff, disk_space, find_duplicates_cached, index_remote_using, index_scan, is_mount_point,
-    reclaim, remove_path, validate_globs, DiffReport, DirSize, DupGroup, FileStats, HashCache,
-    Index, Options, Progress, ReclaimAction, ReclaimReport, RemoveMode, RemoveReport, Role,
-    ScanReport, ScanSummary, ScanTree, Snapshot, CHECKPOINT_INTERVAL, FIND_DEFAULT_LIMIT,
-    FIND_MAX_LIMIT,
+    diff, disk_space, index_dupes, index_remote_using, index_scan, is_mount_point, reclaim,
+    remove_path, validate_globs, DiffReport, DirSize, FileStats, GroupCopy, HashStats, Index,
+    IndexGroup, IndexReportOptions, LocationStatus, Options, Progress, ReclaimAction,
+    ReclaimReport, RemoveMode, RemoveReport, Role, ScanReport, ScanSummary, ScanTree, Snapshot,
+    Suggest, FIND_DEFAULT_LIMIT, FIND_MAX_LIMIT,
 };
 use serde::{Deserialize, Serialize};
 use tauri::{Emitter, LogicalSize, Manager};
@@ -56,9 +56,6 @@ type Shared = Arc<RwLock<Cached>>;
 struct AppState {
     jobs: Mutex<HashMap<u64, Progress>>,
     trees: Mutex<HashMap<u64, Shared>>,
-    /// File hashes of earlier duplicate searches (loaded on first use, saved
-    /// after each search), so searching again only reads changed files.
-    hashes: Mutex<Option<Arc<HashCache>>>,
     /// The elevated MFT helper, once started.
     helper: Mutex<Option<Arc<helper::Helper>>>,
 }
@@ -558,59 +555,261 @@ async fn diff_since(
     .await
 }
 
-/// Find duplicate files as job `job` (progress emitted live).
+const INDEX_DUPES_DEFAULT_LIMIT: usize = 1000;
+const INDEX_DUPES_MAX_LIMIT: usize = 5000;
+
+/// One copy in the indexed duplicate report, with the location the GUI must
+/// show next to its path.
+#[derive(Serialize)]
+struct GuiDupCopy {
+    key: String,
+    path: PathBuf,
+    display_path: String,
+    location_uuid: String,
+    host: String,
+    root: PathBuf,
+    remote: bool,
+    available: bool,
+    probable: bool,
+    suggest: Option<Suggest>,
+    shared_inodes: Vec<String>,
+}
+
+/// An indexed duplicate group adapted to the existing duplicate view. `files`
+/// are display paths (a remote copy carries its `ssh://`/`adb://` host), while
+/// `copies` carries the per-location truth the action logic needs.
+#[derive(Serialize)]
+struct GuiDupGroup {
+    hash: String,
+    digest: Option<String>,
+    algo: String,
+    sample: Option<String>,
+    size: u64,
+    files: Vec<String>,
+    reclaimable_by_file: Vec<u64>,
+    wasted: u64,
+    copies: Vec<GuiDupCopy>,
+    unique_copies: u64,
+    available_copies: u64,
+    probable_copies: u64,
+    reclaimable_bytes: u64,
+    actionable_bytes: u64,
+    savings_may_be_shared: bool,
+}
+
+/// A location as the indexed report saw it, plus host and role.
+#[derive(Serialize)]
+struct GuiDupLocation {
+    uuid: String,
+    host: String,
+    root: PathBuf,
+    role: Role,
+    available: bool,
+    rotational: bool,
+    cow: bool,
+}
+
+/// One page of the estate-wide indexed duplicate report.
+#[derive(Serialize)]
+struct IndexDupesPage {
+    total_groups: usize,
+    offset: usize,
+    limit: usize,
+    reclaimable_bytes_total: u64,
+    actionable_bytes_total: u64,
+    groups: Vec<GuiDupGroup>,
+    locations: Vec<GuiDupLocation>,
+    stats: HashStats,
+    warnings: Vec<String>,
+    unverifiable_total: usize,
+}
+
+fn display_copy_path(host: &str, path: &Path) -> String {
+    let path = path.to_string_lossy();
+    if diskghost_core::remote::is_remote_host(host) {
+        format!("{host}/{path}")
+    } else {
+        path.into_owned()
+    }
+}
+
+fn gui_copy(copy: &GroupCopy, status: Option<&LocationStatus>) -> GuiDupCopy {
+    let host = status
+        .map(|l| l.host.clone())
+        .unwrap_or_else(|| "local".into());
+    let root = status
+        .map(|l| l.root.clone())
+        .unwrap_or_else(|| PathBuf::from("/"));
+    let display_path = display_copy_path(&host, &copy.path);
+    GuiDupCopy {
+        key: display_path.clone(),
+        path: copy.path.clone(),
+        display_path,
+        location_uuid: copy.location_uuid.clone(),
+        host: host.clone(),
+        root,
+        remote: diskghost_core::remote::is_remote_host(&host),
+        available: copy.available,
+        probable: copy.probable,
+        suggest: copy.suggest,
+        shared_inodes: copy
+            .shared_inodes
+            .iter()
+            .map(|p| display_copy_path(&host, p))
+            .collect(),
+    }
+}
+
+fn gui_group(group: &IndexGroup, status: &[LocationStatus]) -> GuiDupGroup {
+    let by_uuid = |uuid: &str| status.iter().find(|l| l.uuid == uuid);
+    let copies: Vec<GuiDupCopy> = group
+        .copies
+        .iter()
+        .map(|c| gui_copy(c, by_uuid(&c.location_uuid)))
+        .collect();
+    let files: Vec<String> = copies.iter().map(|c| c.key.clone()).collect();
+    let local_actionable = |c: &GuiDupCopy| !c.remote && c.available && !c.probable;
+    let reclaimable_by_file: Vec<u64> = copies
+        .iter()
+        .map(|c| if local_actionable(c) { group.size } else { 0 })
+        .collect();
+    let local_copies = copies.iter().filter(|c| local_actionable(c)).count() as u64;
+    let keeper_is_local = copies.first().is_some_and(local_actionable);
+    let wasted = group
+        .size
+        .saturating_mul(local_copies.saturating_sub(u64::from(keeper_is_local)));
+    let key = group
+        .hash
+        .clone()
+        .or_else(|| group.sample.clone())
+        .unwrap_or_else(|| {
+            format!(
+                "size-{}-{}",
+                group.size,
+                files.first().map(String::as_str).unwrap_or("")
+            )
+        });
+    GuiDupGroup {
+        hash: key,
+        digest: group.hash.clone(),
+        algo: group.algo.clone(),
+        sample: group.sample.clone(),
+        size: group.size,
+        files,
+        reclaimable_by_file,
+        wasted,
+        copies,
+        unique_copies: group.unique_copies,
+        available_copies: group.available_copies,
+        probable_copies: group.probable_copies,
+        reclaimable_bytes: group.reclaimable_bytes,
+        actionable_bytes: group.actionable_bytes,
+        savings_may_be_shared: group.savings_may_be_shared,
+    }
+}
+
+fn index_dupes_page(
+    report: &diskghost_core::IndexDupesReport,
+    status: &[LocationStatus],
+    location: Option<&str>,
+    limit: usize,
+    offset: usize,
+) -> IndexDupesPage {
+    let groups: Vec<&IndexGroup> = report
+        .groups
+        .iter()
+        .filter(|g| location.is_none_or(|u| g.copies.iter().any(|c| c.location_uuid == u)))
+        .collect();
+    let total = groups.len();
+    let reclaimable = groups.iter().map(|g| g.reclaimable_bytes).sum();
+    let actionable = groups.iter().map(|g| g.actionable_bytes).sum();
+    let page = groups
+        .iter()
+        .skip(offset)
+        .take(limit)
+        .map(|g| gui_group(g, status))
+        .collect();
+    let locations = report
+        .locations
+        .iter()
+        .map(|l| {
+            let st = status.iter().find(|s| s.uuid == l.uuid);
+            GuiDupLocation {
+                uuid: l.uuid.clone(),
+                host: st.map(|s| s.host.clone()).unwrap_or_else(|| "local".into()),
+                root: l.root.clone(),
+                role: st.map(|s| s.role).unwrap_or(Role::Normal),
+                available: l.available,
+                rotational: l.rotational,
+                cow: l.cow,
+            }
+        })
+        .collect();
+    IndexDupesPage {
+        total_groups: total,
+        offset,
+        limit,
+        reclaimable_bytes_total: reclaimable,
+        actionable_bytes_total: actionable,
+        groups: page,
+        locations,
+        stats: report.stats,
+        warnings: report.warnings.clone(),
+        unverifiable_total: report.unverifiable.len(),
+    }
+}
+
+/// Find duplicates across every indexed location as job `job` (progress
+/// emitted live). This is the same report engine as MCP `dupes_report`:
+/// local and remote indexed copies are grouped together; remote copies are
+/// displayed with their host and are never mutation targets in the GUI.
 #[tauri::command]
 async fn find_dupes(
     app: tauri::AppHandle,
     job: u64,
-    path: String,
     mb: u64,
-    opts: WalkOpts,
-) -> Result<Vec<DupGroup>, String> {
+    limit: Option<usize>,
+    offset: Option<usize>,
+    location: Option<String>,
+) -> Result<IndexDupesPage, String> {
     let running = Running::start(&app, job);
     blocking(move || {
-        if is_remote_url(&path) {
-            return Err(format!(
-                "{path}: duplicates on a remote host are found with \
-                 `diskghost index add {path}` and `diskghost dupes --index`"
-            ));
+        let db = index_db()
+            .ok_or_else(|| "no data directory (set HOME or XDG_DATA_HOME)".to_string())?;
+        if !db.exists() {
+            return Err("no index yet — add a location first".to_string());
         }
-        let p = PathBuf::from(&path);
-        if !p.is_dir() {
-            return Err(format!("not a directory: {path}"));
+        let idx =
+            Index::open(&db).map_err(|e| format!("cannot open index {}: {e}", db.display()))?;
+        let status = idx
+            .status_without_remote_probe()
+            .map_err(|e| e.to_string())?;
+        if status.is_empty() {
+            return Err("no indexed locations — add a location first".to_string());
         }
-        let file = hash_cache_file(&app)?;
-        let cache = {
-            let state = app.state::<AppState>();
-            let mut slot = state.hashes.lock().map_err(|e| e.to_string())?;
-            slot.get_or_insert_with(|| Arc::new(HashCache::load(&file)))
-                .clone()
+        if let Some(u) = location.as_deref() {
+            if !status.iter().any(|l| l.uuid == u) {
+                return Err(format!("no indexed location {u:?}"));
+            }
+        }
+        let opts = IndexReportOptions {
+            min_size: mb.saturating_mul(1024 * 1024),
+            singles: false,
+            singles_paths: false,
         };
-        // Checkpoint hashes.bin while the search runs, so a crash or kill
-        // keeps what it hashed; the checkpoint thread ends with the search.
-        let groups = cache.checkpoint_while(&file, CHECKPOINT_INTERVAL, || {
-            find_duplicates_cached(
-                &p,
-                mb * 1024 * 1024,
-                &opts.to_options(),
-                &running.progress,
-                &cache,
-            )
-        });
-        drop(running);
-        // Persist in the background; the result is shown right away.
-        std::thread::spawn(move || {
-            let _ = cache.save(&file);
-        });
-        Ok(groups)
+        let report = index_dupes(&idx, &opts, &running.progress).map_err(|e| e.to_string())?;
+        let limit = limit
+            .unwrap_or(INDEX_DUPES_DEFAULT_LIMIT)
+            .clamp(1, INDEX_DUPES_MAX_LIMIT);
+        Ok(index_dupes_page(
+            &report,
+            &status,
+            location.as_deref(),
+            limit,
+            offset.unwrap_or(0),
+        ))
     })
     .await
-}
-
-/// Where duplicate-search hashes are kept between runs.
-fn hash_cache_file(app: &tauri::AppHandle) -> Result<PathBuf, String> {
-    let base = app.path().app_data_dir().map_err(|e| e.to_string())?;
-    Ok(base.join("hashes.bin"))
 }
 
 /// Request cancellation of job `job`, if it is still running.
@@ -647,6 +846,20 @@ struct ReclaimJob {
     size: u64,
 }
 
+fn validate_reclaim_jobs(jobs: &[ReclaimJob], act: ReclaimAction) -> Result<(), String> {
+    for j in jobs {
+        // A remote keeper is evidence, not a mutation target: trash/delete
+        // never touch it. Hard-linking does need a local source inode.
+        if act == ReclaimAction::Hardlink {
+            refuse_remote(&j.keep)?;
+        }
+        for p in &j.remove {
+            refuse_remote(p)?;
+        }
+    }
+    Ok(())
+}
+
 /// Reclaim space across many duplicate groups. `action` is delete/trash/hardlink.
 /// Deleted copies are taken out of every open scan.
 #[tauri::command]
@@ -669,12 +882,7 @@ async fn reclaim_dupes(
         let mut done = Vec::new();
         // One path at a time, so the outcome of each is known exactly: the
         // view drops just those copies instead of searching again.
-        for j in &jobs {
-            refuse_remote(&j.keep)?;
-            for p in &j.remove {
-                refuse_remote(p)?;
-            }
-        }
+        validate_reclaim_jobs(&jobs, act)?;
         for j in jobs {
             let keep = PathBuf::from(&j.keep);
             for p in j.remove {
@@ -1721,7 +1929,6 @@ fn main() {
             app.manage(AppState {
                 jobs: Mutex::new(HashMap::new()),
                 trees: Mutex::new(HashMap::new()),
-                hashes: Mutex::new(None),
                 helper: Mutex::new(None),
             });
             #[cfg(target_os = "linux")]
@@ -1919,6 +2126,189 @@ mod tests {
         );
         assert!(find_in(&db, "", None, None, None).unwrap().files.is_empty());
         let _ = std::fs::remove_dir_all(&d);
+    }
+
+    #[test]
+    fn reclaim_validation_allows_a_remote_keeper_but_never_a_remote_target() {
+        let job = ReclaimJob {
+            keep: "ssh://nas//storage/a.bin".into(),
+            remove: vec!["/local/a.bin".into()],
+            size: 10,
+        };
+        assert!(validate_reclaim_jobs(std::slice::from_ref(&job), ReclaimAction::Trash).is_ok());
+        assert!(validate_reclaim_jobs(std::slice::from_ref(&job), ReclaimAction::Delete).is_ok());
+        assert!(
+            validate_reclaim_jobs(std::slice::from_ref(&job), ReclaimAction::Hardlink).is_err()
+        );
+        let remote_target = ReclaimJob {
+            keep: "/local/a.bin".into(),
+            remove: vec!["adb://phone//storage/a.bin".into()],
+            size: 10,
+        };
+        for action in [
+            ReclaimAction::Trash,
+            ReclaimAction::Delete,
+            ReclaimAction::Hardlink,
+        ] {
+            assert!(validate_reclaim_jobs(std::slice::from_ref(&remote_target), action).is_err());
+        }
+    }
+
+    #[test]
+    fn indexed_groups_carry_remote_location_truth_and_keep_remote_read_only() {
+        let status = vec![
+            LocationStatus {
+                uuid: "local-1".into(),
+                host: "local".into(),
+                role: Role::Normal,
+                root: PathBuf::from("/local"),
+                online: true,
+                files: 1,
+                bytes: 10,
+                last_seen: 0,
+                roots: vec![PathBuf::from("/local")],
+            },
+            LocationStatus {
+                uuid: "ssh-1".into(),
+                host: "ssh://nas".into(),
+                role: Role::Normal,
+                root: PathBuf::from("/storage"),
+                online: true,
+                files: 1,
+                bytes: 10,
+                last_seen: 0,
+                roots: vec![PathBuf::from("/storage")],
+            },
+            LocationStatus {
+                uuid: "adb-1".into(),
+                host: "adb://phone".into(),
+                role: Role::Normal,
+                root: PathBuf::from("/storage/emulated/0"),
+                online: true,
+                files: 1,
+                bytes: 10,
+                last_seen: 0,
+                roots: vec![PathBuf::from("/storage/emulated/0")],
+            },
+        ];
+        let group = IndexGroup {
+            hash: Some("digest".into()),
+            algo: "blake3".into(),
+            sample: None,
+            size: 10,
+            copies: vec![
+                GroupCopy {
+                    location_uuid: "ssh-1".into(),
+                    path: PathBuf::from("/storage/a.bin"),
+                    available: true,
+                    probable: false,
+                    shared_inodes: vec![],
+                    suggest: Some(Suggest::Keep),
+                },
+                GroupCopy {
+                    location_uuid: "local-1".into(),
+                    path: PathBuf::from("/local/a.bin"),
+                    available: true,
+                    probable: false,
+                    shared_inodes: vec![],
+                    suggest: Some(Suggest::Reclaimable),
+                },
+                GroupCopy {
+                    location_uuid: "adb-1".into(),
+                    path: PathBuf::from("/storage/emulated/0/a.bin"),
+                    available: true,
+                    probable: true,
+                    shared_inodes: vec![],
+                    suggest: None,
+                },
+            ],
+            unique_copies: 2,
+            available_copies: 2,
+            probable_copies: 1,
+            reclaimable_bytes: 10,
+            actionable_bytes: 10,
+            savings_may_be_shared: false,
+        };
+        let gui = gui_group(&group, &status);
+        assert_eq!(
+            gui.files,
+            [
+                "ssh://nas//storage/a.bin",
+                "/local/a.bin",
+                "adb://phone//storage/emulated/0/a.bin",
+            ]
+        );
+        assert_eq!(gui.reclaimable_by_file, [0, 10, 0]);
+        assert_eq!(gui.wasted, 10);
+        assert!(gui.copies[0].remote);
+        assert_eq!(gui.copies[0].host, "ssh://nas");
+        assert!(!gui.copies[1].remote);
+        assert!(gui.copies[2].remote);
+        assert!(gui.copies[2].probable);
+    }
+
+    #[test]
+    fn indexed_report_page_is_estate_wide_pageable_and_enriches_locations() {
+        let status = vec![LocationStatus {
+            uuid: "ssh-1".into(),
+            host: "ssh://nas".into(),
+            role: Role::Master,
+            root: PathBuf::from("/storage"),
+            online: true,
+            files: 1,
+            bytes: 10,
+            last_seen: 0,
+            roots: vec![PathBuf::from("/storage")],
+        }];
+        let group = IndexGroup {
+            hash: Some("digest".into()),
+            algo: "blake3".into(),
+            sample: None,
+            size: 10,
+            copies: vec![GroupCopy {
+                location_uuid: "ssh-1".into(),
+                path: PathBuf::from("/storage/a.bin"),
+                available: true,
+                probable: false,
+                shared_inodes: vec![],
+                suggest: Some(Suggest::Keep),
+            }],
+            unique_copies: 2,
+            available_copies: 1,
+            probable_copies: 0,
+            reclaimable_bytes: 10,
+            actionable_bytes: 0,
+            savings_may_be_shared: false,
+        };
+        let report = diskghost_core::IndexDupesReport {
+            groups: vec![group],
+            singles: None,
+            locations: vec![diskghost_core::ReportLocation {
+                uuid: "ssh-1".into(),
+                root: PathBuf::from("/storage"),
+                available: true,
+                rotational: false,
+                cow: false,
+            }],
+            stats: HashStats::default(),
+            warnings: vec!["warn".into()],
+            unverifiable: vec![],
+        };
+        let page = index_dupes_page(&report, &status, None, 1, 0);
+        assert_eq!(page.total_groups, 1);
+        assert_eq!(page.groups.len(), 1);
+        assert_eq!(page.locations[0].host, "ssh://nas");
+        assert_eq!(page.locations[0].role, Role::Master);
+        assert_eq!(page.warnings, ["warn"]);
+        assert!(index_dupes_page(&report, &status, Some("missing"), 1, 0)
+            .groups
+            .is_empty());
+        assert_eq!(
+            index_dupes_page(&report, &status, Some("ssh-1"), 1, 0)
+                .groups
+                .len(),
+            1
+        );
     }
 
     #[test]

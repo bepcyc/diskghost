@@ -582,6 +582,47 @@
     return abs ? { kind: "local", path: p } : { error: "locNotAbsolute" };
   }
 
+  // The indexed location covering `target`, choosing the longest scanned
+  // root when several locations or roots overlap. Remote targets match both
+  // the exact `ssh://`/`adb://` host and the remote path inside that host.
+  function locationForPath(locations, target) {
+    const parsed = locationTarget(target);
+    if (parsed.error) return null;
+    let best = null;
+    const consider = (l, root, remote, under) => {
+      const text = String(root || "");
+      if (!under || (best && best.root.length >= text.length)) return;
+      best = { uuid: l.uuid, host: l.host, root: text, remote, location: l };
+    };
+    for (const l of locations || []) {
+      const roots = l.roots && l.roots.length ? l.roots : [l.root];
+      if (parsed.kind === "remote") {
+        if (l.host !== `${parsed.scheme}://${parsed.host}`) continue;
+        const m = parsed.url.match(/^(?:ssh|adb):\/\/[^/]+(?:\/(.*))?$/s);
+        const remotePath = (m && m[1]) || "/";
+        if (!remotePath.startsWith("/")) continue;
+        for (const root of roots) {
+          const r = String(root);
+          const base = r.replace(/\/+$/, "") || "/";
+          const under = base === "/" ? remotePath.startsWith("/") : remotePath === base || remotePath.startsWith(`${base}/`);
+          consider(l, r, true, under);
+        }
+      } else if (!/^(ssh|adb):\/\//.test(l.host)) {
+        for (const root of roots) consider(l, root, false, isUnder(parsed.path, String(root)));
+      }
+    }
+    return best;
+  }
+
+  // Whether an indexed copy may be changed by the GUI. Remote, offline and
+  // merely probable copies are evidence in the report, never mutation
+  // targets. Legacy walk groups carry no `copies`; their paths are local.
+  function dupCopyActionable(g, i) {
+    const c = g && Array.isArray(g.copies) ? g.copies[i] : null;
+    if (c) return !c.remote && Boolean(c.available) && !c.probable;
+    return !/^(ssh|adb):\/\//.test(String((g && g.files && g.files[i]) || ""));
+  }
+
   // The drive a path lives on ("c:", "\\server\share", "/"), for scheduling.
   function driveKey(path) {
     const p = String(path);
@@ -734,7 +775,7 @@
       const remove = [];
       let groupBytes = 0;
       g.files.forEach((f, i) => {
-        if (f !== kept && (withProt || !flags[i])) {
+        if (f !== kept && dupCopyActionable(g, i) && (withProt || !flags[i])) {
           remove.push(f);
           groupBytes += g.reclaimable_by_file[i];
         }
@@ -755,7 +796,7 @@
     pct, EXCLUDE_PRESETS, DEFAULT_SETTINGS, mergeSettings, activeExcludes, categoryOf,
     categorize, bucketLabel, jobsToStart, driveKey, driveMedia, groupDrives, remoteDrive, locationRemoteDrive, indexedRemoteUrls, driveLines, mapItems, parentPath, isUnder, SETTINGS_VERSION,
     diskOf, deviceKey, volumeName, deviceTree,
-    locationTarget, indexJobView,
+    locationTarget, locationForPath, dupCopyActionable, indexJobView,
     estimateScan, exceedsUsed, COMPRESS_FS,
     isProtectedPath, folderSets, protectedExcludes, dropReclaimed,
   };

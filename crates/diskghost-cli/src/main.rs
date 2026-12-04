@@ -1041,8 +1041,8 @@ fn print_index_dupes(r: &IndexDupesReport, singles_file: Option<&Path>) {
     }
     if !r.unverifiable.is_empty() {
         println!(
-            "Unverifiable: {} set(s) of same-size files hashed with different algorithms \
-             (install b3sum on the remote host to compare them):",
+            "Unverifiable: {} set(s) of same-size files whose different digest algorithms \
+             no reachable local copy can bridge:",
             r.unverifiable.len()
         );
         for u in &r.unverifiable {
@@ -1268,8 +1268,8 @@ fn print_index_add(path: &Path, s: &ScanSummary) {
     }
     if s.algo.as_deref().is_some_and(|a| a != "blake3") {
         println!(
-            "  note: no b3sum on the host — its digests are compared only with each other; \
-             same-size local files are reported unverifiable"
+            "  note: no b3sum on the host — reachable local collision candidates are \
+             cross-hashed under its algorithm when the index report compares them"
         );
     }
     if s.skipped > 0 {

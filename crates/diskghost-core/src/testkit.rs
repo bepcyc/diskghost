@@ -610,8 +610,11 @@ impl FakeHost {
     pub(crate) fn digest(tool: &str, content: &[u8]) -> Vec<u8> {
         match tool {
             "b3sum" => blake3::hash(content).as_bytes().to_vec(),
-            "md5sum" => fake_digest(b"md5:", content, 16),
-            "sha1sum" => fake_digest(b"sha1:", content, 20),
+            "md5sum" => md5::compute(content).0.to_vec(),
+            "sha1sum" => {
+                use sha1::Digest;
+                sha1::Sha1::digest(content).to_vec()
+            }
             _ => panic!("no such tool {tool}"),
         }
     }
@@ -644,13 +647,6 @@ impl FakeHost {
             .iter()
             .filter(move |(p, _)| root == "/" || p.starts_with(&format!("{root}/")))
     }
-}
-
-fn fake_digest(tag: &[u8], content: &[u8], len: usize) -> Vec<u8> {
-    let mut h = blake3::Hasher::new();
-    h.update(tag);
-    h.update(content);
-    h.finalize().as_bytes()[..len].to_vec()
 }
 
 fn ok(stdout: Vec<u8>) -> io::Result<ExecOut> {

@@ -223,9 +223,6 @@ head -c 5000 /dev/zero | tr '\0' '\033' > "$1/y/unique.bin""#,
 
     // ---- add_location (ssh): transport / agent_note verbatim
     let mut remote_uuid = None;
-    // Whether the remote digests are BLAKE3 (agent tier, or b3sum on the
-    // host): only then can they group with local files.
-    let mut remote_blake3 = false;
     if let Some(r) = &remote {
         let url = format!("ssh://{}/{}", r.host, r.dir); // `host//abs/path`
         let add = m.ok("add_location", json!({"path": url, "role": "scratch"}));
@@ -244,7 +241,6 @@ head -c 5000 /dev/zero | tr '\0' '\033' > "$1/y/unique.bin""#,
         );
         assert_eq!(s["seen"], 5, "{done}");
         assert!(matches!(s["transport"].as_str(), Some("agent" | "shell")));
-        remote_blake3 = s["algo"] == "blake3";
         remote_uuid = Some(s["uuid"].as_str().unwrap().to_string());
     }
 
@@ -317,9 +313,9 @@ head -c 5000 /dev/zero | tr '\0' '\033' > "$1/y/unique.bin""#,
         .iter()
         .find(|g| g["size"] == 65536)
         .expect("64 KiB group");
-    let want = if remote_blake3 { 5 } else { 3 };
+    let want = if remote.is_some() { 5 } else { 3 };
     assert_eq!(local_group["unique_copies"], want, "{local_group}");
-    if remote_blake3 {
+    if remote.is_some() {
         let hosts: std::collections::BTreeSet<_> = local_group["copies"]
             .as_array()
             .unwrap()
@@ -329,11 +325,9 @@ head -c 5000 /dev/zero | tr '\0' '\033' > "$1/y/unique.bin""#,
         assert_eq!(
             hosts.len(),
             2,
-            "copies must span both locations: {local_group}"
+            "copies must span both locations even when the remote shell used MD5/SHA-1: {local_group}"
         );
-    } else if remote.is_some() {
-        // Honest: MD5 from a host without b3sum never groups with BLAKE3.
-        assert!(rep["unverifiable_total"].as_u64().unwrap() >= 1, "{rep}");
+        assert_eq!(rep["unverifiable_total"].as_u64().unwrap(), 0, "{rep}");
     }
     // Paging and the location filter.
     let page = m.ok(

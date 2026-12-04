@@ -70,11 +70,14 @@
 //! # Digests of different algorithms
 //!
 //! Local files are hashed with BLAKE3; a remote host without `b3sum` gives
-//! MD5 or SHA-1 digests. Digests of different algorithms cannot be
-//! compared: a BLAKE3 row and an MD5 row of the same size are **never**
-//! reported as duplicates — the report lists them as `unverifiable`. Groups
-//! key on (size, algorithm, digest). Install `b3sum` on the remote host to
-//! compare its files with local ones.
+//! MD5 or SHA-1 digests. The digest itself still cannot be rewritten or
+//! compared across algorithms, so the indexed duplicate report hashes the
+//! reachable local candidate under the remote algorithm too (in one pass
+//! that also computes its canonical BLAKE3) and persists that compatibility
+//! digest. No remote file content crosses the network, yet identical bytes
+//! group together instead of staying `unverifiable` merely because the
+//! remote shell lacked `b3sum`. A mixed set remains unverifiable when no
+//! reachable local file can supply the missing comparison digest.
 
 use std::io;
 use std::process::{Command, Stdio};

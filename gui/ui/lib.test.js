@@ -426,6 +426,54 @@ test("reclaimPlan counts every passed group and never removes protected copies w
   assert.equal(protOn.prot, true);
 });
 
+test("locationForPath resolves SSH and ADB targets to their longest indexed root", () => {
+  const locations = [
+    { uuid: "local-root", host: "local", root: "/media/disk", roots: ["/media/disk"] },
+    { uuid: "local-nested", host: "local", root: "/media/disk", roots: ["/media/disk/photos"] },
+    { uuid: "ssh-root", host: "ssh://nas", root: "/storage", roots: ["/storage"] },
+    { uuid: "ssh-music", host: "ssh://nas", root: "/storage", roots: ["/storage/music"] },
+    { uuid: "adb-download", host: "adb://192.168.1.3:5555", root: "/storage/emulated/0", roots: ["/storage/emulated/0/Download"] },
+  ];
+
+  assert.equal(lib.locationForPath(locations, "/media/disk/photos/2024").uuid, "local-nested");
+  assert.equal(lib.locationForPath(locations, "ssh://nas//storage/music/album/a.flac").uuid, "ssh-music");
+  assert.equal(lib.locationForPath(locations, "ssh://nas//storage/other/a.bin").uuid, "ssh-root");
+  assert.equal(lib.locationForPath(locations, "adb://192.168.1.3:5555//storage/emulated/0/Download/a.jpg").uuid, "adb-download");
+  assert.equal(lib.locationForPath(locations, "ssh://other//storage/music/album/a.flac"), null);
+  assert.equal(lib.locationForPath(locations, "ssh://nas//elsewhere/a.bin"), null);
+});
+
+test("reclaimPlan treats remote copies as evidence but never as mutation targets", () => {
+  const copy = (remote, available = true, probable = false) => ({ remote, available, probable });
+  const remoteKept = {
+    hash: "r", size: 10,
+    files: ["ssh://nas//data/a.bin", "/local/a.bin", "/local/b.bin"],
+    reclaimable_by_file: [0, 10, 10],
+    copies: [copy(true), copy(false), copy(false)],
+  };
+  const p = lib.reclaimPlan([remoteKept], new Map(), false);
+  assert.deepEqual(p.jobs, [{ keep: "ssh://nas//data/a.bin", remove: ["/local/a.bin", "/local/b.bin"], size: 10, prot: false, bytes: 20 }]);
+  assert.equal(p.bytes, 20);
+
+  const localKept = {
+    ...remoteKept,
+    files: ["/local/a.bin", "ssh://nas//data/a.bin", "/local/b.bin"],
+    reclaimable_by_file: [10, 0, 10],
+    copies: [copy(false), copy(true), copy(false)],
+  };
+  const q = lib.reclaimPlan([localKept], new Map(), false);
+  assert.deepEqual(q.jobs[0].remove, ["/local/b.bin"], "the remote copy is never removed");
+
+  const uncertain = {
+    hash: "u", size: 5,
+    files: ["/local/a.bin", "/local/off.bin", "adb://phone//storage/a.bin"],
+    reclaimable_by_file: [5, 5, 0],
+    copies: [copy(false), copy(false, false), copy(true, true, true)],
+  };
+  const u = lib.reclaimPlan([uncertain], new Map(), false);
+  assert.deepEqual(u.jobs, [], "offline and probable copies do not make a mutation plan");
+});
+
 test("theme setting survives a round trip and rejects junk", () => {
   assert.equal(lib.mergeSettings(null).theme, "auto");
   assert.equal(lib.mergeSettings({ theme: "light" }).theme, "light");
@@ -650,6 +698,14 @@ test("deviceTree falls back gracefully without backend device fields", () => {
 // In the browser lib.js exports bare globals (Object.assign on the global
 // object) — there is no `lib` namespace. app.js must call the helpers
 // unqualified, like it already does for human()/mergeSettings().
+test("remote and folder duplicate entry points use the shared indexed search", () => {
+  const src = require("node:fs").readFileSync(require("node:path").join(__dirname, "app.js"), "utf8");
+  assert.match(src, /btn\("copies", t\("dupes"\), \{ class: "small quiet", onclick: \(\) => startDupes\(d\.path\) \}\)/);
+  assert.match(src, /btn\("copies", t\("dupesHere"\), \{ class: "quiet", "data-fk": "act-dupes", onclick: \(\) => startDupes\(j\.path\) \}\)/);
+  assert.match(src, /const j = enqueue\("dupes", "\*"\)/);
+  assert.match(src, /invoke\("find_dupes", \{ job: j\.id, mb: j\.mb, limit: DUP_RENDER_CAP, offset: 0 \}\)/);
+});
+
 test("app.js uses the lib helpers as bare globals", () => {
   const fs = require("fs");
   const src = fs.readFileSync(__dirname + "/app.js", "utf8");

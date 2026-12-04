@@ -12,7 +12,7 @@
 //! disk fills one location, and each scan only answers for the subtree it
 //! walked.
 //!
-//! # Schema (version 7, `PRAGMA user_version`)
+//! # Schema (version 10, `PRAGMA user_version`)
 //!
 //! ```sql
 //! meta      (key TEXT PRIMARY KEY, value INTEGER NOT NULL)
@@ -38,6 +38,8 @@
 //!            sample BLOB,  -- BLAKE3 of first+last 16 KiB; NULL = not computed
 //!            algo TEXT,    -- v4: algorithm of `full`: blake3 | md5 | sha1
 //!            full BLOB,    -- whole-file digest (32/16/20 bytes); NULL = not computed
+//!            md5 BLOB,     -- v10: local compatibility digest, NULL = not computed
+//!            sha1 BLOB,    -- v10: local compatibility digest, NULL = not computed
 //!            seen INTEGER, -- scan generation that last saw the row
 //!            racy INTEGER, -- v6: mtime within RACY_WINDOW_NS of the scan
 //!                          -- that recorded it: re-read at the next scan
@@ -63,8 +65,10 @@
 //! check ever looks at its `root` (that path may exist here too, holding
 //! other files). Its `full` digest is BLAKE3 when the host has `b3sum` or
 //! runs the uploaded agent (`transport = 'agent'`), else MD5 / SHA-1
-//! (`algo`) — comparable only with digests of the same algorithm. `sample`
-//! stays NULL.
+//! (`algo`). A remote row's `sample` stays NULL. When the remote algorithm
+//! is MD5 or SHA-1, the report may compute and store that same algorithm in
+//! a local row's `md5`/`sha1` compatibility column so the two sides can be
+//! compared without reading remote content over the network.
 //!
 //! A **scan root** is a folder `index add` was given. One volume may have
 //! several. `apply` quarantines a file into the longest scan root holding
@@ -96,7 +100,7 @@ use crate::walk::{walk, MountEntry};
 use crate::{phase, Options, Progress};
 
 /// Schema version this build reads and writes.
-pub(crate) const SCHEMA_VERSION: i64 = 9;
+pub(crate) const SCHEMA_VERSION: i64 = 10;
 
 /// Version 0 → 1. Each later migration is one more entry; never edit one
 /// that has shipped.
@@ -212,6 +216,15 @@ ALTER TABLE locations ADD COLUMN inode_ref_root TEXT;
 ALTER TABLE locations ADD COLUMN inode_ref_kind TEXT;
 ALTER TABLE locations ADD COLUMN inode_ref_gen INTEGER;
 ALTER TABLE locations ADD COLUMN inode_ref_subvol TEXT;
+",
+    // v10: compatibility digests of a local file under the hash tools a
+    // shell-tier remote may have (the row's own `full` stays BLAKE3). They
+    // let a report compare local bytes with remote MD5/SHA-1 evidence
+    // without reading remote content over the network, and persist so the
+    // next report does not read the local file again.
+    r"
+ALTER TABLE files ADD COLUMN md5 BLOB CHECK (md5 IS NULL OR length(md5) = 16);
+ALTER TABLE files ADD COLUMN sha1 BLOB CHECK (sha1 IS NULL OR length(sha1) = 20);
 ",
 ];
 
@@ -1605,7 +1618,7 @@ pub(crate) fn scan_with(
         let mut reset = tx
             .prepare_cached(
                 "UPDATE files SET size = ?3, mtime_ns = ?4, dev = ?5, ino = ?6, \
-                 sample = NULL, full = NULL, seen = ?7, racy = ?8, ctime_ns = ?9 \
+                 sample = NULL, full = NULL, md5 = NULL, sha1 = NULL, seen = ?7, racy = ?8, ctime_ns = ?9 \
                  WHERE location_id = ?1 AND path = ?2",
             )
             .map_err(db_err)?;

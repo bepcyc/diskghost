@@ -797,7 +797,7 @@ fn local_and_remote_blake3_copies_form_one_group() {
 }
 
 #[test]
-fn mixed_algorithms_never_group_and_are_reported_unverifiable() {
+fn shell_md5_copies_are_cross_verified_with_local_blake3_copies() {
     let e = Estate::new("remote-mixed");
     write(&e.loc("A").join("f.bin"), &content(1));
     write(&e.loc("A").join("g.bin"), &content(1));
@@ -809,28 +809,88 @@ fn mixed_algorithms_never_group_and_are_reported_unverifiable() {
     assert_eq!(s.algo.as_deref(), Some("md5"));
     assert_eq!(remote_rows(&e, UUID)[0].3, "md5");
     let r = e.report(&Estate::opts());
-    // Two groups: local blake3 pair, remote md5 pair — never one of four.
-    let mut algos: Vec<(&str, u64)> = r
-        .groups
-        .iter()
-        .map(|g| (g.algo.as_str(), g.unique_copies))
-        .collect();
-    algos.sort();
-    assert_eq!(algos, [("blake3", 2), ("md5", 2)]);
-    let md5 = r.groups.iter().find(|g| g.algo == "md5").unwrap();
+    assert_eq!(r.groups.len(), 1, "{:#?}", r.groups);
+    let g = &r.groups[0];
+    assert_eq!(g.algo, "blake3");
+    assert_eq!(g.unique_copies, 4);
     assert_eq!(
-        md5.hash.as_deref(),
-        Some(hex(&FakeHost::digest("md5sum", &content(1))).as_str())
+        g.hash.as_deref(),
+        Some(blake3::hash(&content(1)).to_hex().as_str())
     );
-    assert!(md5
-        .copies
-        .iter()
-        .all(|c| c.location_uuid == UUID && c.path.starts_with("/storage")));
-    assert_eq!(r.unverifiable.len(), 1, "{:#?}", r.unverifiable);
-    let u = &r.unverifiable[0];
-    assert_eq!(u.size, BIG as u64);
-    assert_eq!(u.algos, ["blake3", "md5"]);
-    assert_eq!(u.copies.len(), 4);
+    assert_eq!(
+        g.copies
+            .iter()
+            .filter(|c| c.location_uuid == "vol-A")
+            .count(),
+        2
+    );
+    assert_eq!(
+        g.copies.iter().filter(|c| c.location_uuid == UUID).count(),
+        2
+    );
+    assert!(r.unverifiable.is_empty(), "{:#?}", r.unverifiable);
+}
+
+#[test]
+fn shell_md5_cross_verification_is_persisted_and_not_read_again() {
+    let e = Estate::new("remote-md5-persist");
+    let f = e.loc("A").join("f.bin");
+    write(&f, &content(1));
+    std::fs::File::options()
+        .write(true)
+        .open(&f)
+        .unwrap()
+        .set_modified(std::time::SystemTime::now() - std::time::Duration::from_secs(7200))
+        .unwrap();
+    e.add("A");
+    let h = FakeHost::linux().with_tools(&["md5sum", "find", "stat"]);
+    h.put("/storage/f.bin", &content(1), T0);
+    e.add_remote(URL, &h).unwrap();
+
+    let first = e.report(&Estate::opts());
+    assert_eq!(first.groups.len(), 1, "{:#?}", first.groups);
+    assert_eq!(first.groups[0].unique_copies, 2);
+    let (md5_len, sha1_len, full_len): (Option<i64>, Option<i64>, Option<i64>) = e
+        .idx
+        .conn
+        .query_row(
+            "SELECT length(md5), length(sha1), length(full) FROM files f \
+             JOIN locations l ON l.id = f.location_id \
+             WHERE l.uuid = 'vol-A' AND f.path = 'f.bin'",
+            [],
+            |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
+        )
+        .unwrap();
+    assert_eq!(md5_len, Some(16));
+    assert_eq!(sha1_len, None);
+    assert_eq!(full_len, Some(32));
+
+    let second = e.report(&Estate::opts());
+    assert_eq!(second.groups.len(), 1, "{:#?}", second.groups);
+    assert_eq!(second.groups[0].unique_copies, 2);
+    assert!(
+        e.reads().is_empty(),
+        "persisted digests must make the second report read nothing: {:?}",
+        e.reads()
+    );
+}
+
+#[test]
+fn shell_md5_cross_verification_rejects_different_bytes() {
+    let e = Estate::new("remote-md5-different");
+    write(&e.loc("A").join("f.bin"), &same_ends(1));
+    e.add("A");
+    let h = FakeHost::linux().with_tools(&["md5sum", "find", "stat"]);
+    h.put("/storage/f.bin", &content(1), T0);
+    e.add_remote(URL, &h).unwrap();
+
+    let r = e.report(&Estate::opts());
+    assert!(r.groups.is_empty(), "{:#?}", r.groups);
+    assert!(
+        r.unverifiable.is_empty(),
+        "a reachable local file is decidable under the remote algorithm: {:#?}",
+        r.unverifiable
+    );
 }
 
 #[cfg(unix)]
@@ -859,8 +919,9 @@ fn a_remote_row_never_takes_a_hash_from_a_local_file_at_the_same_path() {
     );
     assert_eq!(remote_rows(&e, &s.uuid)[0].2.as_deref(), Some(&md5[..]));
     assert_eq!(remote_rows(&e, &s.uuid)[0].3, "md5");
-    assert!(r.groups.is_empty());
-    assert_eq!(r.unverifiable.len(), 1);
+    assert_eq!(r.groups.len(), 1, "{:#?}", r.groups);
+    assert_eq!(r.groups[0].unique_copies, 2, "{:#?}", r.groups[0]);
+    assert!(r.unverifiable.is_empty(), "{:#?}", r.unverifiable);
 }
 
 #[test]

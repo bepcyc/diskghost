@@ -772,6 +772,33 @@ function dupeOpts(includeProt) {
   return o;
 }
 
+// Start the estate-wide indexed duplicate report. A folder that is not in
+// the persistent index is indexed first, then the same all-locations report
+// starts automatically — local and remote targets take the identical path.
+function startDupes(path) {
+  path = String(path || "").trim();
+  if (path) {
+    const parsed = locationTarget(path);
+    if (parsed.error) {
+      status(t(parsed.error), true);
+      return null;
+    }
+    if (!locationForPath(locations, path)) {
+      const indexing = enqueue("index", parsed.kind === "remote" ? parsed.url : parsed.path);
+      if (indexing && indexing.state === "done") {
+        const d = enqueue("dupes", "*");
+        if (d) d.origin = path;
+        return d;
+      }
+      if (indexing) indexing.thenDupes = true;
+      return indexing;
+    }
+  }
+  const j = enqueue("dupes", "*");
+  if (j) j.origin = path || null;
+  return j;
+}
+
 function enqueue(kind, path, { select = true, refresh = false, includeProt = false, locExclude = [], locAgent = "auto" } = {}) {
   path = String(path || "").trim();
   if (!path) {
@@ -862,7 +889,8 @@ async function runJob(j) {
       j.elapsedMs = performance.now() - j.startedAt;
       j.state = j.cancelRequested ? "cancelled" : "done";
     } else {
-      j.groups = await invoke("find_dupes", { job: j.id, path: j.root, mb: j.mb, opts: j.opts });
+      j.report = await invoke("find_dupes", { job: j.id, mb: j.mb, limit: DUP_RENDER_CAP, offset: 0 });
+      j.groups = j.report.groups;
       j.elapsedMs = performance.now() - j.startedAt;
       j.keep = new Map();
       j.tagged = false;
@@ -872,8 +900,14 @@ async function runJob(j) {
       j.hashesKept = out.hashesKept;
     }
   } catch (e) {
-    j.state = "error";
-    j.error = errText(e);
+    if (j.kind === "dupes" && j.cancelRequested) {
+      j.state = "cancelled";
+      j.groups = [];
+      j.hashesKept = (j.lastPhase || 0) >= 1;
+    } else {
+      j.state = "error";
+      j.error = errText(e);
+    }
   }
   // Closed while it ran: the backend stored the tree only now — free it.
   if (j.closed) {
@@ -887,7 +921,13 @@ async function runJob(j) {
     rememberRemote(j.root);
     loadDrives();
   }
-  if (j.kind === "index") loadLocations();
+  if (j.kind === "index") {
+    await loadLocations();
+    if (j.thenDupes && j.state === "done" && !j.closed) {
+      const d = enqueue("dupes", "*");
+      if (d) d.origin = j.root;
+    }
+  }
 }
 
 async function cancelJob(j) {
@@ -1009,7 +1049,12 @@ function jobState(j) {
   return ["check", t("stDone")];
 }
 
+function jobScope(j) {
+  return j.kind === "dupes" && j.root === "*" ? t("allIndexedLocations") : j.root;
+}
+
 function jobName(j) {
+  if (j.kind === "dupes" && j.root === "*") return t("allIndexedLocations");
   return /^[A-Za-z]:\\?$/.test(j.root) || j.root === "/" ? j.root : baseName(j.root);
 }
 
@@ -1224,7 +1269,7 @@ function welcomeView() {
       el("td", { class: "num muted", text: human(d.total) }),
       el("td", { class: "cell-acts" },
         btn("scan", t("scan"), { class: "small", onclick: () => enqueue("scan", d.path) }),
-        btn("copies", t("dupes"), { class: "small quiet", onclick: () => enqueue("dupes", d.path) })));
+        btn("copies", t("dupes"), { class: "small quiet", onclick: () => startDupes(d.path) })));
   });
   return el("div", { class: "welcome" },
     el("header", { class: "welcome-head" },
@@ -1322,7 +1367,7 @@ function progressView(j) {
     : null;
   return el("div", { class: "stage" }, el("section", { class: "panel stage-panel", "aria-busy": "true" },
     el("header", { class: "panel-head" }, el("h2", { id: "pv-title", text: p.title })),
-    el("p", { class: "path", text: j.root }),
+    el("p", { class: "path", text: jobScope(j) }),
     steps,
     el("p", { class: "figure num", id: "pv-bytes", text: human(j.bytes) }),
     el("div", { class: `bar is-big${p.frac == null ? " is-indeterminate" : ""}`, id: "pv-meter", role: "progressbar", "aria-valuemin": "0", "aria-valuemax": "100", "aria-valuenow": p.frac == null ? null : String(Math.round(p.frac * 100)) },
@@ -1369,7 +1414,7 @@ function updateProgressView(j) {
 function errorView(j) {
   return el("div", { class: "stage" }, el("section", { class: "panel stage-panel" },
     el("header", { class: "panel-head" }, el("h2", { text: t("stError") })),
-    el("p", { class: "path", text: j.root }),
+    el("p", { class: "path", text: jobScope(j) }),
     banner("danger", j.error),
     el("div", { class: "row-acts" },
       btn("refresh", t("retry"), { class: "primary", onclick: () => rescan(j) }),
@@ -1393,7 +1438,7 @@ function scanView(j) {
     crumbBar(j),
     el("div", { class: "viewhead-acts" },
       btn("compare", t("compare"), { class: "quiet", "data-fk": "act-compare", disabled: j.partial, title: j.partial ? t("compareNeedsComplete") : null, onclick: () => openCompare(j) }),
-      btn("copies", t("dupesHere"), { class: "quiet", "data-fk": "act-dupes", onclick: () => enqueue("dupes", j.path) }),
+      btn("copies", t("dupesHere"), { class: "quiet", "data-fk": "act-dupes", onclick: () => startDupes(j.path) }),
       btn("refresh", t("rescan"), { "data-fk": "act-rescan", title: "F5", onclick: () => rescan(j) })));
   const notice = partialNotice(v, j);
   return el("div", { class: "view scan-view" },
@@ -2085,8 +2130,13 @@ function dupesView(j) {
   const groups = j.groups || [];
   const wrap = el("div", { class: "view dupes-view" });
   wrap.append(el("header", { class: "viewhead" },
-    el("h1", { class: "view-title" }, icon("copies"), el("span", { text: `${t("dupesIn")} ` }), el("span", { class: "path", text: j.root })),
+    el("h1", { class: "view-title" }, icon("copies"), el("span", { text: `${t("dupesIn")} ` }), el("span", { class: "path", text: jobScope(j) })),
     el("div", { class: "viewhead-acts" }, btn("refresh", t("rescan"), { "data-fk": "act-rescan", title: "F5", onclick: () => rescan(j) }))));
+  if (j.root === "*") wrap.append(el("p", { class: "muted", text: t("dupesIndexNote") }));
+  for (const warning of j.report?.warnings || []) wrap.append(banner("warn", warning));
+  if ((j.report?.total_groups || 0) > groups.length) {
+    wrap.append(banner("warn", tf("dupesPagePartial", { shown: num(groups.length), total: num(j.report.total_groups) })));
+  }
   if (j.state === "cancelled") {
     wrap.append(banner("warn", `${t("dupesCancelled")} ${t(j.hashesKept ? "dupesHashesKept" : "dupesNothingKept")}`,
       btn("refresh", t("searchAgain"), { class: "small", onclick: () => rescan(j) })));
@@ -2102,7 +2152,7 @@ function dupesView(j) {
       ? stat(t("protFound"), human(sum(prot)), `${num(prot.length)} ${t("groups")} · ${t(j.dupShowProt ? "protShownSub" : "protHiddenSub")}`,
         { role: "button", tabindex: "0", class: "is-link", "data-fk": "prot-toggle", onclick: () => { j.dupShowProt = !j.dupShowProt; renderMain(); } })
       : stat(t("protSkipped"), "—", t("protSkippedSub"),
-        { role: "button", tabindex: "0", class: "is-link", "data-fk": "prot-include", onclick: () => { j.includeProt = true; j.dupShowProt = true; rescan(j); } }),
+        { role: "button", tabindex: "0", class: "is-link", "data-fk": "prot-include", onclick: () => { j.includeProt = true; j.dupShowProt = true; renderMain(); } }),
     stat(t("kScan"), fmtMs(j.elapsedMs || 0), `${t("minSizeUsed")} ${num(j.mb)} MB`)));
   if (!groups.length) {
     wrap.append(el("p", { class: "empty", text: t("noDupes") }));
@@ -2188,15 +2238,23 @@ function dupesView(j) {
             el("span", { class: "num", text: tf("dupLogicalSize", { b: human(g.size) }) }),
             el("span", { class: "muted", text: t(`cat_${g.cat}`) }),
             g.anyProt ? el("span", { class: "tag is-warn", title: t("protWhy") }, icon("lock"), t("protBadge")) : null,
-            el("span", { class: "tag", title: `BLAKE3 ${g.hash}` }, icon("check"), t("identical")),
+            el("span", { class: "tag", title: g.digest ? `${g.algo.toUpperCase()} ${g.digest}` : `${t("sampleOnly")} ${g.sample || ""}` }, icon(g.digest ? "check" : "alert"), g.digest ? t("identical") : t("probableCopy")),
             el("span", { class: "dup-waste num", text: `${human(reclaimable(g))} ${t("reclaimable")}` })));
         g.files.forEach((f, i) => {
-          const radio = el("input", { type: "radio", name: `keep-${g.hash}`, "aria-label": `${t("keep")} ${f}`, onchange: () => { j.keep.set(g.hash, f); fill(); } });
+          const c = Array.isArray(g.copies) ? g.copies[i] : null;
+          const eligible = c ? Boolean(c.available) && !c.probable : true;
+          const radio = el("input", { type: "radio", name: `keep-${g.hash}`, disabled: !eligible, "aria-label": `${t("keep")} ${f}`, onchange: () => { j.keep.set(g.hash, f); fill(); } });
           if (f === kept) radio.checked = true;
-          const goes = f !== kept && (j.dupShowProt || !g.prot[i]);
+          const actionable = dupCopyActionable(g, i);
+          const goes = f !== kept && actionable && (j.dupShowProt || !g.prot[i]);
+          const role = f === kept ? t("keep") : goes ? t("goes") : c?.probable ? t("probableCopy") : c && !c.available ? t("offlineCopy") : c?.remote ? t("remoteCopy") : t("protKept");
+          const where = c ? `${c.host === "local" ? t("localCopy") : c.host.replace(/^(ssh|adb):\/\//, "")}:${c.root}` : "";
           box.append(el("label", { class: `dup-file${f === kept ? " is-kept" : goes ? " is-goes" : " is-protected"}` }, radio,
-            el("span", { class: "dup-role", text: f === kept ? t("keep") : goes ? t("goes") : t("protKept") }),
-            el("span", { class: "with-ic dup-path" }, g.prot[i] ? icon("lock", t("protWhy")) : null, el("span", { class: "path", text: f }))));
+            el("span", { class: "dup-role", text: role }),
+            el("span", { class: "with-ic dup-path" },
+              g.prot[i] ? icon("lock", t("protWhy")) : c?.remote ? icon("network") : null,
+              el("span", { class: "path", text: f }),
+              c ? el("span", { class: "tag", title: `${t("locUuid")}: ${c.location_uuid}` }, icon(c.remote ? "network" : "drive"), where) : null)));
         });
         frag.append(box);
       }
@@ -2282,7 +2340,7 @@ async function browse() {
 }
 
 $("pathform").addEventListener("submit", (e) => { e.preventDefault(); enqueue("scan", $("path").value); });
-$("btn-dupes").addEventListener("click", () => enqueue("dupes", $("path").value.trim() || active()?.path || ""));
+$("btn-dupes").addEventListener("click", () => startDupes($("path").value.trim() || active()?.path || ""));
 $("btn-browse").addEventListener("click", browse);
 $("btn-settings").addEventListener("click", () => openSettings());
 $("btn-excludes").addEventListener("click", () => openSettings(true));

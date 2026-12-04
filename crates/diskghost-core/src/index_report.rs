@@ -11,11 +11,15 @@
 //! mount of the same filesystem) are one copy, listed with its other names.
 //! Offline copies count but are never suggested for any action.
 //!
-//! Remote (ssh) locations are never read from here: their digests were made
-//! on the remote host by `index add`. A group keys on (size, algorithm,
-//! digest): a remote MD5 or SHA-1 digest only ever groups with digests of
-//! the same algorithm, and same-size files hashed with different algorithms
-//! are listed as `unverifiable` — never as copies of each other.
+//! Remote (ssh/adb) locations are never read from here: their digests were
+//! made on the remote host by `index add`. When that host had only MD5 or
+//! SHA-1, the report hashes the reachable local candidates of the same size
+//! under that algorithm too — in the same read that gives their canonical
+//! BLAKE3 — and persists those compatibility digests. The algorithms are
+//! therefore transport encodings, not separate estates: identical bytes form
+//! one group without remote file content ever crossing the network. A mixed
+//! set is `unverifiable` only when no reachable local file can supply the
+//! missing comparison digest (for example every local candidate is offline).
 
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::io;
@@ -58,9 +62,10 @@ pub struct IndexDupesReport {
     pub stats: HashStats,
     /// Problems that did not stop the report (missing or unreadable files).
     pub warnings: Vec<String>,
-    /// Same-size files whose digests were made with different algorithms
-    /// (BLAKE3 here, MD5 or SHA-1 on a remote host without `b3sum`): whether
-    /// they are copies of each other cannot be told — never a group.
+    /// Same-size files whose digests were made with different algorithms and
+    /// which no reachable local file can bridge (BLAKE3 here, MD5 or SHA-1
+    /// on a remote host without `b3sum`): whether they are copies of each
+    /// other cannot be told — never a group.
     pub unverifiable: Vec<Unverifiable>,
 }
 
@@ -340,6 +345,17 @@ pub(crate) fn compute_groups(
             }
         }
     }
+    // 3b. A remote shell often knows only MD5 or SHA-1 while local files
+    // are BLAKE3. That is a transport limitation, not evidence that the
+    // files differ: hash reachable local candidates under the remote
+    // algorithm too, then compare those digests as first-class copies.
+    cross_hash_locals(
+        &locs, &mut rows, &mut phys, &buckets, &stats, progress, probe,
+    );
+    if progress.cancelled() {
+        return Err(cancelled());
+    }
+
     persist(idx, &locs, &rows)?;
     if progress.cancelled() {
         return Err(cancelled());
@@ -368,7 +384,10 @@ pub(crate) fn compute_groups(
             .iter()
             .filter_map(|&p| algo_class(&phys[p]))
             .collect();
-        if algos.len() > 1 {
+        let undecidable_here = classed
+            .iter()
+            .all(|&p| phys[p].remote || !phys[p].available);
+        if algos.len() > 1 && undecidable_here {
             grouped.extend(&classed);
             unverifiable.push((size, classed));
         }
@@ -505,6 +524,8 @@ pub(crate) struct Row {
     pub(crate) full: Option<[u8; 32]>,
     /// A whole-file digest of another algorithm (remote MD5 / SHA-1).
     pub(crate) alt: Option<(HashAlgo, Vec<u8>)>,
+    /// Persisted compatibility digests of a local file.
+    pub(crate) extra: BTreeMap<HashAlgo, Vec<u8>>,
     /// On a reachable volume but gone or unreadable: left out.
     pub(crate) excluded: bool,
     /// Differs from its stored row.
@@ -528,7 +549,7 @@ fn load_colliding(idx: &Index, min: u64, at: &HashMap<i64, usize>) -> io::Result
     let mut st = idx
         .conn
         .prepare(&format!(
-            "SELECT location_id, path, size, mtime_ns, dev, ino, sample, full, algo, racy \
+            "SELECT location_id, path, size, mtime_ns, dev, ino, sample, full, algo, racy, md5, sha1 \
                  FROM files \
                  WHERE size >= ?1 AND {NOT_QUARANTINED} AND size IN \
                    (SELECT size FROM files WHERE size >= ?1 AND {NOT_QUARANTINED} \
@@ -549,12 +570,15 @@ fn load_colliding(idx: &Index, min: u64, at: &HashMap<i64, usize>) -> io::Result
                 r.get::<_, Option<Vec<u8>>>(7)?,
                 r.get::<_, String>(8)?,
                 r.get::<_, bool>(9)?,
+                r.get::<_, Option<Vec<u8>>>(10)?,
+                r.get::<_, Option<Vec<u8>>>(11)?,
             ))
         })
         .map_err(db_err)?;
     let mut out = Vec::new();
     for row in rows {
-        let (loc, path, size, mtime, dev, ino, sample, full, algo, racy) = row.map_err(db_err)?;
+        let (loc, path, size, mtime, dev, ino, sample, full, algo, racy, md5, sha1) =
+            row.map_err(db_err)?;
         let Some(&loc) = at.get(&loc) else { continue };
         let algo = HashAlgo::parse(&algo).unwrap_or(HashAlgo::Blake3);
         let (full, alt) = match (algo, full) {
@@ -562,6 +586,12 @@ fn load_colliding(idx: &Index, min: u64, at: &HashMap<i64, usize>) -> io::Result
             (a, Some(d)) if d.len() == a.digest_len() => (None, Some((a, d))),
             _ => (None, None),
         };
+        let mut extra = BTreeMap::new();
+        for (algo, digest) in [(HashAlgo::Md5, md5), (HashAlgo::Sha1, sha1)] {
+            if let Some(digest) = digest.filter(|d| d.len() == algo.digest_len()) {
+                extra.insert(algo, digest);
+            }
+        }
         out.push(Row {
             loc,
             path,
@@ -572,6 +602,7 @@ fn load_colliding(idx: &Index, min: u64, at: &HashMap<i64, usize>) -> io::Result
             sample: hash32(sample),
             full,
             alt,
+            extra,
             excluded: false,
             dirty: false,
             racy,
@@ -622,6 +653,7 @@ fn refresh(locs: &[Loc], rows: &mut [Row], stats: &Counters, progress: &Progress
                 r.ino = ino;
                 r.sample = None;
                 r.full = None;
+                r.extra.clear();
                 r.dirty = true;
                 stats.changed.fetch_add(1, Ordering::Relaxed);
             } else {
@@ -634,6 +666,7 @@ fn refresh(locs: &[Loc], rows: &mut [Row], stats: &Counters, progress: &Progress
                     // in the same timestamp tick. Read it again.
                     r.sample = None;
                     r.full = None;
+                    r.extra.clear();
                     r.dirty = true;
                 }
             }
@@ -684,7 +717,7 @@ fn persist(idx: &Index, locs: &[Loc], rows: &[Row]) -> io::Result<()> {
         let mut set = tx
             .prepare_cached(
                 "UPDATE files SET size = ?3, mtime_ns = ?4, dev = ?5, ino = ?6, \
-                 sample = ?7, full = ?8, algo = 'blake3', racy = ?9 \
+                 sample = ?7, full = ?8, algo = 'blake3', racy = ?9, md5 = ?10, sha1 = ?11 \
                  WHERE location_id = ?1 AND path = ?2",
             )
             .map_err(db_err)?;
@@ -699,6 +732,8 @@ fn persist(idx: &Index, locs: &[Loc], rows: &[Row]) -> io::Result<()> {
                 r.sample.as_ref().map(|h| &h[..]),
                 r.full.as_ref().map(|h| &h[..]),
                 r.racy,
+                r.extra.get(&HashAlgo::Md5).map(|h| &h[..]),
+                r.extra.get(&HashAlgo::Sha1).map(|h| &h[..]),
             ])
             .map_err(db_err)?;
         }
@@ -715,6 +750,8 @@ pub(crate) struct Phys {
     pub(crate) full: Option<[u8; 32]>,
     /// A digest of another algorithm (remote MD5 / SHA-1).
     pub(crate) alt: Option<(HashAlgo, Vec<u8>)>,
+    /// Further whole-file digests computed for cross-algorithm comparison.
+    pub(crate) extra: BTreeMap<HashAlgo, Vec<u8>>,
     pub(crate) available: bool,
     /// On a remote host.
     pub(crate) remote: bool,
@@ -771,6 +808,9 @@ fn physical(locs: &[Loc], rows: &[Row]) -> Vec<Phys> {
                 if ph.alt.is_none() {
                     ph.alt = r.alt.clone();
                 }
+                for (a, d) in &r.extra {
+                    ph.extra.entry(*a).or_insert_with(|| d.clone());
+                }
             }
             None => {
                 at.insert(key, out.len());
@@ -780,6 +820,7 @@ fn physical(locs: &[Loc], rows: &[Row]) -> Vec<Phys> {
                     sample: r.sample,
                     full: r.full,
                     alt: r.alt.clone(),
+                    extra: r.extra.clone(),
                     available,
                     remote: locs[r.loc].remote,
                     excluded: false,
@@ -903,6 +944,198 @@ pub(crate) fn in_order<T: Send>(
     out
 }
 
+/// One local physical file to hash under a remote compatibility algorithm.
+struct CrossHashItem {
+    phys: usize,
+    path: PathBuf,
+    size: u64,
+    rotational: bool,
+    location: usize,
+    algo: HashAlgo,
+}
+
+/// The digests made in one read of a local file for remote compatibility.
+struct CrossDigests {
+    compat: Vec<u8>,
+    blake3: [u8; 32],
+}
+
+/// Hash `path` with a non-BLAKE3 compatibility algorithm, computing the
+/// canonical BLAKE3 in the same pass: the report gets strong evidence for
+/// the same bytes it already had to read.
+fn hash_file_algo(path: &Path, algo: HashAlgo) -> Option<CrossDigests> {
+    use std::io::Read;
+
+    let mut f = std::fs::File::open(path).ok()?;
+    let mut buf = [0u8; 256 * 1024];
+    let mut b3 = blake3::Hasher::new();
+    match algo {
+        HashAlgo::Md5 => {
+            let mut h = md5::Context::new();
+            loop {
+                let n = f.read(&mut buf).ok()?;
+                if n == 0 {
+                    break;
+                }
+                h.consume(&buf[..n]);
+                b3.update(&buf[..n]);
+            }
+            Some(CrossDigests {
+                compat: h.compute().0.to_vec(),
+                blake3: *b3.finalize().as_bytes(),
+            })
+        }
+        HashAlgo::Sha1 => {
+            use sha1::Digest;
+
+            let mut h = sha1::Sha1::new();
+            loop {
+                let n = f.read(&mut buf).ok()?;
+                if n == 0 {
+                    break;
+                }
+                h.update(&buf[..n]);
+                b3.update(&buf[..n]);
+            }
+            Some(CrossDigests {
+                compat: h.finalize().to_vec(),
+                blake3: *b3.finalize().as_bytes(),
+            })
+        }
+        HashAlgo::Blake3 => None,
+    }
+}
+
+/// Read every cross-algorithm candidate whole, keeping the same spinning
+/// disk batching as the BLAKE3 pass.
+fn hash_all_cross(
+    items: Vec<CrossHashItem>,
+    stats: &Counters,
+    progress: &Progress,
+    probe: &Probe,
+) -> Vec<(usize, HashAlgo, Option<CrossDigests>)> {
+    let bytes = items.iter().map(|i| i.size).sum();
+    progress.enter(phase::HASH, items.len() as u64, bytes);
+    let on_read = probe.on_read;
+    let mut by_algo: BTreeMap<HashAlgo, Vec<CrossHashItem>> = BTreeMap::new();
+    for item in items {
+        by_algo.entry(item.algo).or_default().push(item);
+    }
+    let mut out = Vec::new();
+    for (algo, items) in by_algo {
+        let mut owner: HashMap<PathBuf, (usize, u64)> = HashMap::new();
+        let hash_items: Vec<HashItem> = items
+            .iter()
+            .map(|w| {
+                owner.insert(w.path.clone(), (w.phys, w.size));
+                HashItem {
+                    path: w.path.clone(),
+                    size: w.size,
+                    rotational: w.rotational,
+                    location: w.location,
+                }
+            })
+            .collect();
+        let one = |it: &HashItem| {
+            let (p, size) = owner[&it.path];
+            if progress.cancelled() {
+                return (p, algo, None);
+            }
+            on_read(&it.path);
+            let digest = hash_file_algo(&it.path, algo);
+            if digest.is_some() {
+                stats.full_hashed.fetch_add(1, Ordering::Relaxed);
+                stats.bytes_read.fetch_add(size, Ordering::Relaxed);
+            }
+            progress.files.fetch_add(1, Ordering::Relaxed);
+            progress.bytes.fetch_add(size, Ordering::Relaxed);
+            (p, algo, digest)
+        };
+        for batch in hash_plan(hash_items) {
+            match batch.threads {
+                None => out.extend(batch.items.par_iter().map(one).collect::<Vec<_>>()),
+                Some(n) => out.extend(in_order(n, &batch.items, &one)),
+            }
+        }
+    }
+    out
+}
+
+/// Compute the remote shell's digest algorithm for reachable local files in
+/// a size bucket where a remote row already carries that digest. Without
+/// this every SSH/ADB shell-only location is second-class: identical bytes
+/// are called "unverifiable" solely because the two sides used different
+/// digest tools.
+fn cross_hash_locals(
+    locs: &[Loc],
+    rows: &mut [Row],
+    phys: &mut [Phys],
+    buckets: &BTreeMap<u64, Vec<usize>>,
+    stats: &Counters,
+    progress: &Progress,
+    probe: &Probe,
+) {
+    let mut work = Vec::new();
+    for members in buckets.values() {
+        let needed: BTreeSet<HashAlgo> = members
+            .iter()
+            .filter_map(|&p| phys[p].alt.as_ref().map(|(a, _)| *a))
+            .filter(|a| *a != HashAlgo::Blake3)
+            .collect();
+        if needed.is_empty() {
+            continue;
+        }
+        for &p in members {
+            let ph = &phys[p];
+            if !ph.available || ph.remote || ph.excluded {
+                continue;
+            }
+            let row = &rows[ph.rows[0]];
+            for algo in &needed {
+                let has =
+                    ph.alt.as_ref().is_some_and(|(a, _)| a == algo) || ph.extra.contains_key(algo);
+                if !has {
+                    work.push(CrossHashItem {
+                        phys: p,
+                        path: abs(&locs[row.loc].root, &row.path),
+                        size: ph.size,
+                        rotational: locs[row.loc].rotational,
+                        location: row.loc,
+                        algo: *algo,
+                    });
+                }
+            }
+        }
+    }
+    if work.is_empty() {
+        return;
+    }
+    let results = hash_all_cross(work, stats, progress, probe);
+    for (p, algo, digest) in results {
+        match digest {
+            Some(d) if d.compat.len() == algo.digest_len() => {
+                phys[p].extra.insert(algo, d.compat.clone());
+                if phys[p].full.is_none() {
+                    phys[p].full = Some(d.blake3);
+                }
+                for &r in &phys[p].rows {
+                    if locs[rows[r].loc].available && !locs[rows[r].loc].remote {
+                        rows[r].extra.insert(algo, d.compat.clone());
+                        if rows[r].full.is_none() {
+                            rows[r].full = Some(d.blake3);
+                        }
+                        rows[r].dirty = true;
+                    }
+                }
+            }
+            _ => {
+                phys[p].excluded = true;
+                stats.unreadable.fetch_add(1, Ordering::Relaxed);
+            }
+        }
+    }
+}
+
 /// One group before rendering.
 pub(crate) struct Draft {
     pub(crate) size: u64,
@@ -914,17 +1147,63 @@ pub(crate) struct Draft {
     pub(crate) probable: Vec<usize>,
 }
 
-/// The groups among the physical files of one size: one per whole-file
-/// hash that has a second confirmed or a probable copy, plus offline files
-/// sharing ends that were never hashed whole.
+/// The groups among the physical files of one size: connected components
+/// over every available whole-file digest. A local file hashed under a
+/// remote compatibility algorithm belongs to the same component as the
+/// remote row when those bytes match; different algorithms are transport
+/// encodings of evidence, not separate universes.
 fn group_bucket(phys: &[Phys], members: &[usize]) -> Vec<Draft> {
-    let mut out = Vec::new();
-    let mut by_full: BTreeMap<[u8; 32], Vec<usize>> = BTreeMap::new();
-    for &p in members {
-        if let Some(f) = phys[p].full {
-            by_full.entry(f).or_default().push(p);
+    fn find(parent: &mut [usize], x: usize) -> usize {
+        let mut root = x;
+        while parent[root] != root {
+            root = parent[root];
+        }
+        let mut at = x;
+        while parent[at] != at {
+            let next = parent[at];
+            parent[at] = root;
+            at = next;
+        }
+        root
+    }
+    fn union(parent: &mut [usize], a: usize, b: usize) {
+        let (a, b) = (find(parent, a), find(parent, b));
+        if a != b {
+            parent[b] = a;
         }
     }
+    fn digests(ph: &Phys) -> Vec<(HashAlgo, Vec<u8>)> {
+        let mut out = Vec::new();
+        if let Some(f) = ph.full {
+            out.push((HashAlgo::Blake3, f.to_vec()));
+        }
+        if let Some((a, d)) = &ph.alt {
+            out.push((*a, d.clone()));
+        }
+        out.extend(ph.extra.iter().map(|(a, d)| (*a, d.clone())));
+        out
+    }
+
+    let mut parent: Vec<usize> = (0..phys.len()).collect();
+    let mut first: HashMap<(HashAlgo, Vec<u8>), usize> = HashMap::new();
+    for &p in members {
+        for key in digests(&phys[p]) {
+            if let Some(&other) = first.get(&key) {
+                union(&mut parent, other, p);
+            } else {
+                first.insert(key, p);
+            }
+        }
+    }
+    let mut components: BTreeMap<usize, Vec<usize>> = BTreeMap::new();
+    for &p in members {
+        if digests(&phys[p]).is_empty() {
+            continue;
+        }
+        let root = find(&mut parent, p);
+        components.entry(root).or_default().push(p);
+    }
+
     // Offline (or remote), never hashed whole: probably a copy of a
     // same-size file whose ends match (or whose ends were never read).
     let unhashed: Vec<usize> = members
@@ -932,11 +1211,16 @@ fn group_bucket(phys: &[Phys], members: &[usize]) -> Vec<Draft> {
         .copied()
         .filter(|&p| {
             let ph = &phys[p];
-            ph.full.is_none() && ph.alt.is_none() && (!ph.available || ph.remote)
+            ph.full.is_none()
+                && ph.alt.is_none()
+                && ph.extra.is_empty()
+                && (!ph.available || ph.remote)
         })
         .collect();
+
+    let mut out = Vec::new();
     let mut sample_of_groups: HashSet<[u8; 32]> = HashSet::new();
-    for (full, confirmed) in by_full {
+    for (_, confirmed) in components {
         let sample = confirmed.iter().find_map(|&p| phys[p].sample);
         let probable: Vec<usize> = unhashed
             .iter()
@@ -945,41 +1229,34 @@ fn group_bucket(phys: &[Phys], members: &[usize]) -> Vec<Draft> {
             .collect();
         if confirmed.len() >= 2 || !probable.is_empty() {
             sample_of_groups.extend(sample);
+            let full = confirmed.iter().find_map(|&p| phys[p].full);
+            let alt = if full.is_none() {
+                confirmed.iter().find_map(|&p| {
+                    let ph = &phys[p];
+                    ph.alt
+                        .clone()
+                        .or_else(|| ph.extra.iter().next().map(|(a, d)| (*a, d.clone())))
+                })
+            } else {
+                None
+            };
             out.push(Draft {
                 size: phys[confirmed[0]].size,
-                full: Some(full),
-                alt: None,
+                full,
+                alt,
                 sample,
                 confirmed,
                 probable,
             });
         }
     }
+
     let mut by_sample: BTreeMap<[u8; 32], Vec<usize>> = BTreeMap::new();
     for &p in &unhashed {
         if let Some(s) = phys[p].sample {
             if !sample_of_groups.contains(&s) {
                 by_sample.entry(s).or_default().push(p);
             }
-        }
-    }
-    // Remote digests of another algorithm group only with their own kind.
-    let mut by_alt: BTreeMap<(HashAlgo, Vec<u8>), Vec<usize>> = BTreeMap::new();
-    for &p in members {
-        if let Some(a) = &phys[p].alt {
-            by_alt.entry(a.clone()).or_default().push(p);
-        }
-    }
-    for (alt, confirmed) in by_alt {
-        if confirmed.len() >= 2 {
-            out.push(Draft {
-                size: phys[confirmed[0]].size,
-                full: None,
-                alt: Some(alt),
-                sample: None,
-                confirmed,
-                probable: Vec::new(),
-            });
         }
     }
     for (sample, probable) in by_sample {
@@ -1313,6 +1590,50 @@ mod tests {
         e.add("A");
         e.add("B");
         e
+    }
+
+    #[test]
+    fn local_blake3_and_remote_md5_copies_are_cross_verified() {
+        let e = Estate::new("cross-md5");
+        write(&e.loc("A").join("shared.bin"), &content(1));
+        e.add("A");
+        e.idx
+            .conn
+            .execute(
+                "INSERT INTO locations (uuid, host, root, online, last_seen) \
+                 VALUES ('adb://serial:/storage', 'adb://serial', '/storage', 1, 1)",
+                [],
+            )
+            .unwrap();
+        let loc = e.idx.conn.last_insert_rowid();
+        e.idx
+            .conn
+            .execute(
+                "INSERT INTO files (location_id, path, size, mtime_ns, dev, ino, algo, full, seen) \
+                 VALUES (?1, 'shared.bin', ?2, 1, 0, 1, 'md5', ?3, 1)",
+                rusqlite::params![
+                    loc,
+                    BIG as i64,
+                    md5::compute(content(1)).0.to_vec(),
+                ],
+            )
+            .unwrap();
+
+        let r = e.report(&Estate::opts());
+        let gs = group_of(&r, BIG as u64);
+        assert_eq!(gs.len(), 1, "{:#?}", r.groups);
+        assert_eq!(gs[0].unique_copies, 2, "{:#?}", gs[0]);
+        assert_eq!(gs[0].algo, "blake3");
+        assert_eq!(
+            gs[0].hash.as_deref(),
+            Some(blake3::hash(&content(1)).to_hex().as_str())
+        );
+        assert!(gs[0].copies.iter().any(|c| c.location_uuid == "vol-A"));
+        assert!(gs[0]
+            .copies
+            .iter()
+            .any(|c| c.location_uuid == "adb://serial:/storage"));
+        assert!(r.unverifiable.is_empty(), "{:#?}", r.unverifiable);
     }
 
     #[test]
