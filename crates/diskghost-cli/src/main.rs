@@ -12,7 +12,7 @@ use std::sync::Arc;
 mod mcp;
 
 use clap::{Args, Parser, Subcommand, ValueEnum};
-use diskghost_core::remote::{parse_remote_url, AgentMode};
+use diskghost_core::remote::{canonical_path, parse_remote_url, AgentMode, RealExec};
 use diskghost_core::{
     apply as apply_plan, journal_path, make_plan, undo as undo_journal, ApplyOptions, Plan, Policy,
     RunReport, Status,
@@ -153,8 +153,8 @@ enum Command {
     /// With --index: report from the persistent index across every indexed
     /// volume, unplugged ones included (see `diskghost index`).
     Dupes {
-        /// Directory to scan, or a remote target ssh://host/path or
-        /// adb://serial/path. A remote target is indexed when needed, then
+        /// Directory to scan, or a remote target ssh://host//path or
+        /// adb://serial//path. A remote target is indexed when needed, then
         /// reported through the persistent index across every indexed location.
         #[arg(required_unless_present = "index", conflicts_with = "index")]
         path: Option<PathBuf>,
@@ -618,8 +618,17 @@ fn main() -> ExitCode {
                 return ExitCode::FAILURE;
             };
             if let Some(url) = ssh_url(&path).map(str::to_string) {
-                if let Err(e) = parse_remote_url(&url) {
-                    eprintln!("error: {e}");
+                let remote_path = match parse_remote_url(&url) {
+                    Ok((_, _, path)) => path,
+                    Err(e) => {
+                        eprintln!("error: {e}");
+                        return ExitCode::FAILURE;
+                    }
+                };
+                if !remote_path.starts_with('/') {
+                    eprintln!(
+                        "error: remote folder in {url} is not absolute: use ssh://host//path or adb://serial//path"
+                    );
                     return ExitCode::FAILURE;
                 }
                 if reclaim_arg.is_some() || apply || cache.is_some() {
@@ -641,6 +650,14 @@ fn main() -> ExitCode {
                     );
                     return ExitCode::FAILURE;
                 }
+                let canonical =
+                    match RealExec::for_url(&url).and_then(|x| canonical_path(&x, &remote_path)) {
+                        Ok(path) => path,
+                        Err(e) => {
+                            eprintln!("error: resolving {url}: {e}");
+                            return ExitCode::FAILURE;
+                        }
+                    };
                 let (db, idx) = match open_index_db(db) {
                     Ok(v) => v,
                     Err(e) => {
@@ -648,7 +665,7 @@ fn main() -> ExitCode {
                         return ExitCode::FAILURE;
                     }
                 };
-                let indexed = match remote_target_indexed(&idx, &url) {
+                let indexed = match remote_target_indexed(&idx, &url, &canonical) {
                     Ok(v) => v,
                     Err(e) => {
                         eprintln!("error: reading the index for {url}: {e}");
@@ -672,15 +689,17 @@ fn main() -> ExitCode {
                             return ExitCode::FAILURE;
                         }
                     };
-                    if let Some(n) = &scanned.agent_note {
+                    if !cli.json {
+                        if let Some(n) = &scanned.agent_note {
+                            eprintln!(
+                                "note: agent not used for {url} — {n}; the host's shell tools were used"
+                            );
+                        }
                         eprintln!(
-                            "note: agent not used for {url} — {n}; the host's shell tools were used"
+                            "note: indexed {url} on volume {}; the report covers every indexed location",
+                            scanned.uuid
                         );
                     }
-                    eprintln!(
-                        "note: indexed {url} on volume {}; the report covers every indexed location",
-                        scanned.uuid
-                    );
                 }
                 drop(idx);
                 return run_index_dupes(cli.json, Some(db), &opts, to_file.as_deref());
@@ -1010,16 +1029,12 @@ fn finish_run(json: bool, r: &RunReport, what: &str) -> ExitCode {
 }
 
 /// Whether the persistent index already has a scan root covering the remote
-/// URL's absolute path on exactly that ssh/adb host. This mirrors the GUI:
-/// an already indexed target goes straight to the estate-wide report, while
-/// an unindexed one is indexed first. Relative remote paths cannot be proven
-/// covered this way and are indexed.
-fn remote_target_indexed(idx: &Index, url: &str) -> std::io::Result<bool> {
-    let (scheme, host, target) = parse_remote_url(url)
+/// target's canonical absolute path on exactly that ssh/adb host. This mirrors
+/// the GUI: an already indexed target goes straight to the estate-wide report,
+/// while an unindexed one is indexed first.
+fn remote_target_indexed(idx: &Index, url: &str, target: &str) -> std::io::Result<bool> {
+    let (scheme, host, _) = parse_remote_url(url)
         .map_err(|e| std::io::Error::new(std::io::ErrorKind::InvalidInput, e))?;
-    if !target.starts_with('/') {
-        return Ok(false);
-    }
     let target = target.trim_end_matches('/');
     let target = if target.is_empty() { "/" } else { target };
     let wanted_host = format!("{scheme}://{host}");

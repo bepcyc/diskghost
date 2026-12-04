@@ -795,12 +795,24 @@ pub struct RemoteRoot {
     pub mount: Option<String>,
 }
 
+/// Canonicalise a remote folder exactly as an indexing scan sees it (`cd` +
+/// `pwd -P`), without asking for filesystem metadata. This one shell call is
+/// enough for callers that must compare the target with recorded scan roots:
+/// lexical guesses are wrong for `.` / `..` and symlinks.
+pub fn canonical_path(x: &dyn RemoteExec, path: &str) -> io::Result<String> {
+    resolve_root_flavor(x, path, "none").map(|rr| rr.root)
+}
+
 pub fn resolve_root(x: &dyn RemoteExec, caps: &Capabilities, path: &str) -> io::Result<RemoteRoot> {
     let flavor = match caps.stat {
         StatFlavor::Gnu => "gnu",
         StatFlavor::Bsd => "bsd",
         StatFlavor::None => "none",
     };
+    resolve_root_flavor(x, path, flavor)
+}
+
+fn resolve_root_flavor(x: &dyn RemoteExec, path: &str, flavor: &str) -> io::Result<RemoteRoot> {
     if !shell_safe(path) {
         return Err(io::Error::new(
             io::ErrorKind::InvalidInput,
@@ -840,15 +852,15 @@ pub fn resolve_root(x: &dyn RemoteExec, caps: &Capabilities, path: &str) -> io::
     let id = fs.first().copied().filter(|id| {
         !id.is_empty() && id.bytes().all(|b| b.is_ascii_hexdigit()) && id.bytes().any(|b| b != b'0')
     });
-    let (fsid, fstype) = match caps.stat {
-        StatFlavor::Gnu => (
+    let (fsid, fstype) = match flavor {
+        "gnu" => (
             id.map(str::to_string),
             fs.get(1)
                 .map(|t| t.trim().to_string())
                 .filter(|t| !t.is_empty()),
         ),
-        StatFlavor::Bsd => (id.map(|d| format!("dev{d}")), None),
-        StatFlavor::None => (None, None),
+        "bsd" => (id.map(|d| format!("dev{d}")), None),
+        _ => (None, None),
     };
     let mount = lines
         .next()

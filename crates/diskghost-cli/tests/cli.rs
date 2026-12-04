@@ -39,13 +39,35 @@ fn dupes_help_describes_remote_targets_as_indexed_evidence() {
     assert!(out.status.success());
     let s = String::from_utf8_lossy(&out.stdout);
     for needed in [
-        "ssh://host/path",
-        "adb://serial/path",
+        "ssh://host//path",
+        "adb://serial//path",
         "indexed when needed",
         "every indexed location",
         "--agent",
     ] {
         assert!(s.contains(needed), "missing {needed:?} in dupes help:\n{s}");
+    }
+}
+
+#[test]
+fn dupes_remote_target_must_be_absolute() {
+    for url in [
+        "ssh://fakehost/relative/path",
+        "ssh://fakehost",
+        "adb://emulator-5554/sdcard/Download",
+    ] {
+        let out = Command::new(bin())
+            .args(["dupes", "--json", url])
+            .output()
+            .expect("run diskghost");
+        assert!(!out.status.success(), "{url} unexpectedly succeeded");
+        let err = String::from_utf8_lossy(&out.stderr);
+        assert!(err.contains("is not absolute"), "{url}: {err}");
+        assert!(
+            err.contains("ssh://host//path or adb://serial//path"),
+            "{url}: {err}"
+        );
+        assert!(!err.contains("not a directory"), "{url}: {err}");
     }
 }
 
@@ -1527,10 +1549,9 @@ mod unix {
             String::from_utf8_lossy(&out.stderr)
         );
         let err = String::from_utf8_lossy(&out.stderr);
-        assert!(err.contains("note: indexed ssh://"), "{err}");
         assert!(
-            err.contains("report covers every indexed location"),
-            "{err}"
+            err.is_empty(),
+            "successful --json output must keep stderr empty: {err}"
         );
         assert!(singles.exists(), "--singles-paths file was not written");
         let r: serde_json::Value = serde_json::from_slice(&out.stdout).unwrap();
@@ -1577,6 +1598,69 @@ mod unix {
         );
         let r: serde_json::Value = serde_json::from_slice(&out.stdout).unwrap();
         assert_eq!(r["groups"].as_array().unwrap().len(), 1, "{r:#}");
+        std::fs::remove_dir_all(&d).ok();
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn dupes_of_a_remote_dotdot_path_resolves_before_coverage_is_checked() {
+        let d = scratch("dupes-ssh-dotdot");
+        fake_ssh(&d);
+        let remote = std::fs::canonicalize(&d).unwrap().join("remote");
+        let indexed = remote.join("indexed");
+        let other = remote.join("other");
+        let local = d.join("local");
+        std::fs::create_dir_all(&indexed).unwrap();
+        std::fs::create_dir_all(&other).unwrap();
+        std::fs::create_dir_all(&local).unwrap();
+        std::fs::write(indexed.join("unique.bin"), b"unique").unwrap();
+        let same: Vec<u8> = (0..50_000u32).map(|i| (i % 251) as u8).collect();
+        std::fs::write(other.join("shared.bin"), &same).unwrap();
+        std::fs::write(local.join("shared.bin"), &same).unwrap();
+        let db = d.join("index.db");
+        let db_arg = db.to_str().unwrap();
+        let indexed_url = format!("ssh://fakehost/{}", indexed.display());
+        let dotdot_url = format!("ssh://fakehost/{}/../other", indexed.display());
+
+        for path in [local.to_str().unwrap(), indexed_url.as_str()] {
+            let out = remote_cmd(
+                &d,
+                &["index", "--db", db_arg, "add", "--agent", "never", path],
+            );
+            assert!(
+                out.status.success(),
+                "index {path}: {}",
+                String::from_utf8_lossy(&out.stderr)
+            );
+        }
+        let out = remote_cmd(
+            &d,
+            &[
+                "dupes",
+                "--db",
+                db_arg,
+                "--min-mb",
+                "0",
+                "--json",
+                "--agent",
+                "never",
+                &dotdot_url,
+            ],
+        );
+        assert!(
+            out.status.success(),
+            "{}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+        let err = String::from_utf8_lossy(&out.stderr);
+        assert!(
+            err.is_empty(),
+            "successful --json output must keep stderr empty: {err}"
+        );
+        let r: serde_json::Value = serde_json::from_slice(&out.stdout).unwrap();
+        let groups = r["groups"].as_array().unwrap();
+        assert_eq!(groups.len(), 1, "{r:#}");
+        assert_eq!(groups[0]["unique_copies"], 2, "{r:#}");
         std::fs::remove_dir_all(&d).ok();
     }
 
