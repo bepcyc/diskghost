@@ -2285,6 +2285,9 @@ async function reclaimShown(j, dryRun) {
   const shown = computeShown(j);
   const plan = reclaimPlan(shown, j.keep, j.dupShowProt);
   if (!plan.jobs.length) return status(t("nothingToReclaim"));
+  if (action === "hardlink" && hasRemoteKeeper(plan)) {
+    return status(t("remoteHardlinkKeeper"), true);
+  }
   const hidden = Math.max(0, shown.length - DUP_RENDER_CAP);
   const label = { trash: t("actTrash"), delete: t("actDelete"), hardlink: t("actHardlink") }[action];
   const warn = [

@@ -358,6 +358,13 @@ test("dropReclaimed removes handled copies and finished groups", () => {
   assert.deepEqual(synced.copies.map((c) => c.remote), [false, true], "copy metadata stays on its own path");
   assert.equal(lib.dupCopyActionable(synced, 1), false, "the remote copy never becomes actionable");
   assert.deepEqual(synced.prot, [false, false]);
+  const remoteFirst = [{
+    files: ["ssh://nas//storage/a.bin", "/local/a.bin", "/local/b.bin"], reclaimable_by_file: [0, 8, 8], wasted: 8, size: 8,
+    copies: [{ remote: true, available: true }, { remote: false, available: true }, { remote: false, available: true }],
+    prot: [false, false, false],
+  }];
+  const drained = lib.dropReclaimed(remoteFirst, ["/local/b.bin"])[0];
+  assert.equal(drained.wasted, 0, "remote evidence alone does not leave local-default reclaimable bytes");
   assert.deepEqual(lib.dropReclaimed(groups, []).length, 3);
 });
 
@@ -462,8 +469,10 @@ test("defaultDupKeeper prefers a local copy but honours an explicit remote keepe
   };
   assert.equal(lib.defaultDupKeeper(g, null), "/local/a.bin");
   assert.equal(lib.defaultDupKeeper(g, "ssh://nas//storage/a.bin"), "ssh://nas//storage/a.bin");
-  const protectedFirst = { ...g, prot: [true, false, false] };
-  assert.equal(lib.defaultDupKeeper(protectedFirst, null), "ssh://nas//storage/a.bin", "protected keeper rule is unchanged");
+  const protectedRemote = { ...g, prot: [true, false, false] };
+  assert.equal(lib.defaultDupKeeper(protectedRemote, null), "/local/a.bin", "a protected remote copy is evidence, not the default mutation keeper");
+  const protectedLocal = { ...g, prot: [false, true, false] };
+  assert.equal(lib.defaultDupKeeper(protectedLocal, null), "/local/a.bin", "a protected local copy keeps the protected-keeper rule");
 });
 
 test("reclaimPlan treats remote copies as evidence but never as mutation targets", () => {
@@ -480,6 +489,8 @@ test("reclaimPlan treats remote copies as evidence but never as mutation targets
   const explicitRemote = lib.reclaimPlan([remoteKept], new Map([["r", "ssh://nas//data/a.bin"]]), false);
   assert.deepEqual(explicitRemote.jobs[0], { keep: "ssh://nas//data/a.bin", remove: ["/local/a.bin", "/local/b.bin"], size: 10, prot: false, bytes: 20 },
     "an explicitly chosen remote keeper is evidence for removing both local copies");
+  assert.equal(lib.hasRemoteKeeper(explicitRemote), true, "hardlink validation can reject the remote keeper before touching anything");
+  assert.equal(lib.hasRemoteKeeper(p), false);
 
   const localKept = {
     ...remoteKept,
@@ -504,6 +515,13 @@ test("theme setting survives a round trip and rejects junk", () => {
   assert.equal(lib.mergeSettings(null).theme, "auto");
   assert.equal(lib.mergeSettings({ theme: "light" }).theme, "light");
   assert.equal(lib.mergeSettings({ theme: "neon" }).theme, "auto");
+});
+
+test("duplicate proof text does not claim every copy is BLAKE3-proven", () => {
+  const I18N = require("./i18n.js");
+  for (const lang of ["en", "de"]) {
+    assert.doesNotMatch(I18N[lang].dupHint, /BLAKE3/i, `${lang}.dupHint must cover cross-algorithm remote proof honestly`);
+  }
 });
 
 test("English and German carry the same UI strings", () => {

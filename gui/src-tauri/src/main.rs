@@ -680,7 +680,8 @@ fn gui_group(group: &IndexGroup, status: &[LocationStatus]) -> GuiDupGroup {
         .iter()
         .map(|c| if local_actionable(c) { group.size } else { 0 })
         .collect();
-    let wasted = group.actionable_bytes;
+    let local_copies = copies.iter().filter(|c| local_actionable(c)).count() as u64;
+    let wasted = group.size.saturating_mul(local_copies.saturating_sub(1));
     let key = group
         .hash
         .clone()
@@ -2253,7 +2254,10 @@ mod tests {
             ]
         );
         assert_eq!(gui.reclaimable_by_file, [0, 10, 0]);
-        assert_eq!(gui.wasted, 10);
+        assert_eq!(
+            gui.wasted, 0,
+            "one local copy plus remote evidence has no local-default reclaim"
+        );
         assert!(gui.copies[0].remote);
         assert_eq!(gui.copies[0].host, "ssh://nas");
         assert!(!gui.copies[1].remote);

@@ -381,15 +381,19 @@
         // `copies` and `prot` are parallel to `files`; dropping one without
         // the others would put remote truth onto the wrong path.
         const parallel = (a) => Array.isArray(a) && a.length === g.files.length ? keptAt.map((i) => a[i]) : a;
-        const wasted = reclaimable_by_file.slice(1).reduce((sum, bytes) => sum + bytes, 0);
-        return {
+        const out = {
           ...g,
           files,
           reclaimable_by_file,
           copies: parallel(g.copies),
           prot: parallel(g.prot),
-          wasted,
+          wasted: 0,
         };
+        const keeper = defaultDupKeeper(out, null);
+        const keeperAt = out.files.indexOf(keeper);
+        const total = reclaimable_by_file.reduce((sum, bytes) => sum + bytes, 0);
+        out.wasted = total - (keeperAt >= 0 ? reclaimable_by_file[keeperAt] : 0);
+        return out;
       })
       .filter((g) => g.files.length > 1);
   }
@@ -783,10 +787,14 @@
   function defaultDupKeeper(g, chosen) {
     if (chosen && g.files.includes(chosen)) return chosen;
     const flags = g.prot || g.files.map(isProtectedPath);
-    const pi = flags.indexOf(true);
+    const pi = flags.findIndex((flag, i) => flag && dupCopyActionable(g, i));
     if (pi >= 0) return g.files[pi];
     const local = g.files.findIndex((_, i) => dupCopyActionable(g, i));
     return g.files[local >= 0 ? local : 0];
+  }
+
+  function hasRemoteKeeper(plan) {
+    return (plan && plan.jobs || []).some((job) => /^(ssh|adb):\/\//.test(job.keep));
   }
 
   function reclaimPlan(groups, keep, withProt) {
@@ -822,6 +830,6 @@
     diskOf, deviceKey, volumeName, deviceTree,
     locationTarget, locationForPath, dupCopyActionable, indexJobView,
     estimateScan, exceedsUsed, COMPRESS_FS,
-    isProtectedPath, folderSets, protectedExcludes, dropReclaimed, defaultDupKeeper,
+    isProtectedPath, folderSets, protectedExcludes, dropReclaimed, defaultDupKeeper, hasRemoteKeeper,
   };
 });
