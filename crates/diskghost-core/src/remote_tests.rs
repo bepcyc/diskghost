@@ -4878,6 +4878,275 @@ fn scanning_one_remote_hardlink_invalidates_and_rehashes_every_alias() {
 }
 
 #[test]
+fn scanning_one_remote_hardlink_reconciles_aliases_across_subtree_namespaces() {
+    let mut h = FakeHost::linux()
+        .with_mount(Some("/"))
+        .with_nested_mount_same_fsid_for_test("/a", "/alpha")
+        .with_nested_mount_same_fsid_for_test("/b", "/beta");
+    h.printf = false;
+    let second = T0 / 1_000_000_000 * 1_000_000_000;
+    let ino = h.put("/a/x.bin", b"aaaa", second + 100_000_000);
+    h.put_ino("/b/y.bin", b"aaaa", second + 100_000_000, ino);
+
+    let e = Estate::new("remote-hardlink-cross-location-evidence");
+    write(&e.loc("lv").join("shared.bin"), b"aaaa");
+    e.add("lv");
+    for url in ["ssh://dg-test//a", "ssh://dg-test//b"] {
+        let scan = crate::index::remote_scan_with(
+            &e.idx,
+            url,
+            &h,
+            AgentMode::Never,
+            None,
+            &Progress::default(),
+        )
+        .unwrap();
+        assert_eq!(scan.new, 1, "{url}: {scan:?}");
+    }
+
+    // FakeHost stores the two hardlink names independently; update both to
+    // model the one inode they share. Only `/a` is scanned below.
+    h.put_ino("/a/x.bin", b"bbbb", second + 200_000_000, ino);
+    h.put_ino("/b/y.bin", b"bbbb", second + 200_000_000, ino);
+    let targeted = crate::index::remote_scan_with(
+        &e.idx,
+        "ssh://dg-test//a",
+        &h,
+        AgentMode::Never,
+        None,
+        &Progress::default(),
+    )
+    .unwrap();
+    assert_eq!(targeted.changed, 1, "{targeted:?}");
+
+    let fresh = FakeHost::digest("b3sum", b"bbbb");
+    let mut st = e
+        .idx
+        .conn
+        .prepare(
+            "SELECT path, full, evidence_invalidated FROM files WHERE ino = ?1 ORDER BY location_id, path",
+        )
+        .unwrap();
+    let rows: Vec<(String, Option<Vec<u8>>, bool)> = st
+        .query_map([ino as i64], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)))
+        .unwrap()
+        .map(Result::unwrap)
+        .collect();
+    assert_eq!(rows.len(), 2, "{rows:?}");
+    assert_eq!(
+        rows[0],
+        ("x.bin".to_string(), Some(fresh), false),
+        "the scanned alias keeps only evidence read in this scan: {rows:?}"
+    );
+    assert_eq!(
+        rows[1],
+        ("y.bin".to_string(), None, true),
+        "the unscanned cross-namespace alias must be invalidated, never resealed by inference: {rows:?}"
+    );
+    let report = e.report(&crate::index_report::IndexReportOptions {
+        min_size: 1,
+        ..Default::default()
+    });
+    assert!(
+        report.groups.is_empty(),
+        "a stale cross-location alias digest manufactured a phantom duplicate: {report:#?}"
+    );
+    assert_eq!(
+        report.unverifiable.len(),
+        1,
+        "the withdrawn hardlink evidence is reported as unverifiable, not as a duplicate: {report:#?}"
+    );
+}
+
+#[test]
+fn a_replaced_cross_namespace_alias_never_inherits_the_scanned_inode_digest() {
+    let mut h = FakeHost::linux()
+        .with_mount(Some("/"))
+        .with_nested_mount_same_fsid_for_test("/a", "/alpha")
+        .with_nested_mount_same_fsid_for_test("/b", "/beta");
+    h.printf = false;
+    let second = T0 / 1_000_000_000 * 1_000_000_000;
+    let old_ino = h.put("/a/x.bin", b"aaaa", second + 100_000_000);
+    h.put_ino("/b/y.bin", b"aaaa", second + 100_000_000, old_ino);
+
+    let e = Estate::new("remote-hardlink-cross-location-replacement");
+    for url in ["ssh://dg-test//a", "ssh://dg-test//b"] {
+        crate::index::remote_scan_with(
+            &e.idx,
+            url,
+            &h,
+            AgentMode::Never,
+            None,
+            &Progress::default(),
+        )
+        .unwrap();
+    }
+
+    // Only `/a` is scanned after the write. `/b` is no longer a name of that
+    // inode at all, so the fresh `/a` digest must never be copied onto it.
+    h.put_ino("/a/x.bin", b"bbbb", second + 200_000_000, old_ino);
+    let replacement_ino = h.put("/b/y.bin", b"bbbb", second + 200_000_000);
+    assert_ne!(replacement_ino, old_ino);
+    let scan = crate::index::remote_scan_with(
+        &e.idx,
+        "ssh://dg-test//a",
+        &h,
+        AgentMode::Never,
+        None,
+        &Progress::default(),
+    )
+    .unwrap();
+    assert_eq!(scan.hashed, Some(1), "{scan:?}");
+
+    let stale_row: (Option<Vec<u8>>, bool) = e
+        .idx
+        .conn
+        .query_row(
+            "SELECT full, evidence_invalidated FROM files WHERE path = 'y.bin'",
+            [],
+            |r| Ok((r.get(0)?, r.get(1)?)),
+        )
+        .unwrap();
+    assert_eq!(
+        stale_row,
+        (None, true),
+        "an unscanned replacement path must stay evidenceless until its own scan"
+    );
+}
+
+#[test]
+fn exact_dev_renumbering_does_not_split_remote_hardlink_aliases() {
+    let scan = "/storage/remote";
+    let inside_target = format!("{scan}/zscan");
+    let outside = format!("{scan}/aoutside/shared.bin");
+    let inside = format!("{inside_target}/shared.bin");
+    let mut h = FakeHost::linux().with_dev_under_for_test(scan, 100);
+    let mtime = T0 + 100_000_000;
+    let ino = h.put(&outside, b"aaaa", mtime);
+    h.put_ino(&inside, b"aaaa", mtime, ino);
+
+    let e = Estate::new("remote-hardlink-exact-dev-renumber");
+    let root_url = format!("ssh://dg-test/{scan}");
+    let first = crate::index::remote_scan_with(
+        &e.idx,
+        &root_url,
+        &h,
+        AgentMode::Never,
+        None,
+        &Progress::default(),
+    )
+    .unwrap();
+    assert_eq!(first.new, 2, "{first:?}");
+
+    h.dev_overrides.insert(scan.to_string(), 200);
+    let zscan_url = format!("ssh://dg-test/{inside_target}");
+    let second_scan = crate::index::remote_scan_with(
+        &e.idx,
+        &zscan_url,
+        &h,
+        AgentMode::Never,
+        None,
+        &Progress::default(),
+    )
+    .unwrap();
+    assert_eq!(second_scan.unchanged, 1, "{second_scan:?}");
+    assert_eq!(second_scan.changed, 0, "{second_scan:?}");
+
+    let rows: Vec<(String, i64, Option<Vec<u8>>)> = e
+        .idx
+        .conn
+        .prepare("SELECT path, dev, full FROM files WHERE ino = ?1 ORDER BY path")
+        .unwrap()
+        .query_map([ino as i64], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)))
+        .unwrap()
+        .map(Result::unwrap)
+        .collect();
+    assert_eq!(rows.len(), 2, "{rows:?}");
+    assert!(
+        rows.iter()
+            .all(|(_, dev, full)| *dev == 200 && full.is_some()),
+        "exact inode continuity must carry the device renumbering to every alias: {rows:?}"
+    );
+    let report = e.report(&crate::index_report::IndexReportOptions {
+        min_size: 1,
+        ..Default::default()
+    });
+    assert!(
+        report.groups.is_empty(),
+        "device renumbering must not turn one hardlinked inode into copies: {report:#?}"
+    );
+}
+
+#[test]
+fn failed_cross_namespace_hardlink_hash_never_becomes_a_probable_duplicate() {
+    let mut h = FakeHost::linux()
+        .with_mount(Some("/"))
+        .with_nested_mount_same_fsid_for_test("/a", "/alpha")
+        .with_nested_mount_same_fsid_for_test("/b", "/beta");
+    h.printf = false;
+    let second = T0 / 1_000_000_000 * 1_000_000_000;
+    let ino = h.put("/a/x.bin", b"aaaa", second + 100_000_000);
+    h.put_ino("/b/y.bin", b"aaaa", second + 100_000_000, ino);
+
+    let e = Estate::new("remote-hardlink-cross-location-hash-failure");
+    write(&e.loc("lv").join("shared.bin"), b"aaaa");
+    e.add("lv");
+    for url in ["ssh://dg-test//a", "ssh://dg-test//b"] {
+        crate::index::remote_scan_with(
+            &e.idx,
+            url,
+            &h,
+            AgentMode::Never,
+            None,
+            &Progress::default(),
+        )
+        .unwrap();
+    }
+
+    h.put_ino("/a/x.bin", b"bbbb", second + 200_000_000, ino);
+    h.put_ino("/b/y.bin", b"bbbb", second + 200_000_000, ino);
+    h.set_unreadable("/a/x.bin");
+    let scan = crate::index::remote_scan_with(
+        &e.idx,
+        "ssh://dg-test//a",
+        &h,
+        AgentMode::Never,
+        None,
+        &Progress::default(),
+    )
+    .unwrap();
+    assert_eq!(scan.hashed, Some(0), "{scan:?}");
+
+    let rows: Vec<(String, Option<Vec<u8>>, bool)> = e
+        .idx
+        .conn
+        .prepare("SELECT path, full, evidence_invalidated FROM files WHERE ino = ?1 ORDER BY path")
+        .unwrap()
+        .query_map([ino as i64], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)))
+        .unwrap()
+        .map(Result::unwrap)
+        .collect();
+    assert_eq!(rows.len(), 2, "{rows:?}");
+    assert!(
+        rows.iter().all(|(_, full, bad)| full.is_none() && *bad),
+        "hash failure must leave every alias explicitly evidenceless: {rows:?}"
+    );
+    let report = e.report(&crate::index_report::IndexReportOptions {
+        min_size: 1,
+        ..Default::default()
+    });
+    assert!(
+        report.groups.is_empty(),
+        "withdrawn evidence must not become a probable duplicate: {report:#?}"
+    );
+    assert_eq!(
+        report.unverifiable.len(),
+        1,
+        "the unknown physical file belongs in unverifiable evidence: {report:#?}"
+    );
+}
+
+#[test]
 fn whole_second_shell_stat_collision_is_not_positive_coordinate_evidence() {
     let scan = "/storage/remote";
     let trigger = format!("{scan}/trigger");

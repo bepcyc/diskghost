@@ -12,7 +12,7 @@
 //! disk fills one location, and each scan only answers for the subtree it
 //! walked.
 //!
-//! # Schema (version 11, `PRAGMA user_version`)
+//! # Schema (version 12, `PRAGMA user_version`)
 //!
 //! ```sql
 //! meta      (key TEXT PRIMARY KEY, value INTEGER NOT NULL)
@@ -46,6 +46,8 @@
 //!            ctime_ns INTEGER, -- v7: inode change time; NULL = unknown
 //!            coordinate_version INTEGER, -- v11: 0 = unknown pre-mountinfo
 //!                          -- remote coordinate generation; 1 = mountpoint-relative
+//!            evidence_invalidated INTEGER, -- v12: digest evidence was reset;
+//!                          -- no replacement whole-file evidence is known yet
 //!            PRIMARY KEY (location_id, path)) WITHOUT ROWID
 //! INDEX files_size ON files(size); INDEX files_full ON files(full)
 //! scan_roots (location_id → locations(id) ON DELETE CASCADE,  -- v3
@@ -104,7 +106,7 @@ use crate::walk::{walk, MountEntry};
 use crate::{phase, Options, Progress};
 
 /// Schema version this build reads and writes.
-pub(crate) const SCHEMA_VERSION: i64 = 11;
+pub(crate) const SCHEMA_VERSION: i64 = 12;
 
 /// Coordinate generation written and validated by mountinfo-aware scanners.
 const COORDINATE_VERSION_CURRENT: i64 = 1;
@@ -245,6 +247,16 @@ ALTER TABLE scan_roots ADD COLUMN coordinate_version INTEGER NOT NULL DEFAULT 0
     CHECK (coordinate_version IN (0, 1));
 ALTER TABLE files ADD COLUMN coordinate_version INTEGER NOT NULL DEFAULT 0
     CHECK (coordinate_version IN (0, 1));
+",
+    // v12: a remote scan may invalidate prior digest evidence without being
+    // able to complete replacement whole-file evidence (for example a shell
+    // hash command fails, or the size no longer collides in that scan). That
+    // row must not re-enter a duplicate group as a merely probable copy:
+    // the state is evidence of ignorance, not evidence of similarity. The
+    // next successful host-side hash clears it.
+    r"
+ALTER TABLE files ADD COLUMN evidence_invalidated INTEGER NOT NULL DEFAULT 0
+    CHECK (evidence_invalidated IN (0, 1));
 ",
 ];
 
@@ -2067,6 +2079,23 @@ fn scan_opened_remote(
     if let Some(plan) = &repair_plan {
         apply_remote_coordinate_repair(&tx, loc, plan)?;
     }
+    let filesystem_uuid = crate::index_report::filesystem_of(&uuid).to_owned();
+    let link_locations: Vec<i64> = {
+        let mut st = tx
+            .prepare(
+                "SELECT id, uuid FROM locations                  WHERE host LIKE 'ssh://%' OR host LIKE 'adb://%'",
+            )
+            .map_err(db_err)?;
+        let rows = st
+            .query_map([], |r| Ok((r.get::<_, i64>(0)?, r.get::<_, String>(1)?)))
+            .map_err(db_err)?
+            .collect::<Result<Vec<_>, _>>()
+            .map_err(db_err)?;
+        rows.into_iter()
+            .filter(|(_, u)| crate::index_report::filesystem_of(u) == filesystem_uuid)
+            .map(|(id, _)| id)
+            .collect()
+    };
     // The folder given, relative to the mountpoint (as for a local volume).
     tx.execute(
         "INSERT INTO scan_roots (location_id, path, coordinate_version) VALUES (?1, ?2, ?3)          ON CONFLICT(location_id, path) DO UPDATE SET coordinate_version = excluded.coordinate_version",
@@ -2105,17 +2134,25 @@ fn scan_opened_remote(
         let mut reset = tx
             .prepare_cached(
                 "UPDATE files SET size = ?3, mtime_ns = ?4, dev = ?5, ino = ?6, sample = NULL, \
-                 full = NULL, md5 = NULL, sha1 = NULL, algo = 'blake3', seen = ?7, coordinate_version = ?8 WHERE location_id = ?1 AND path = ?2",
+                 full = NULL, md5 = NULL, sha1 = NULL, algo = 'blake3', evidence_invalidated = 1, \
+                 seen = ?7, coordinate_version = ?8 WHERE location_id = ?1 AND path = ?2",
             )
             .map_err(db_err)?;
         let mut reset_links = tx
             .prepare_cached(
                 "UPDATE files SET size = ?2, mtime_ns = ?3, dev = ?4, ino = ?5, sample = NULL, \
-                 full = NULL, md5 = NULL, sha1 = NULL, algo = 'blake3' \
-                 WHERE location_id = ?1 AND dev = ?4 AND ino = ?5 AND ino <> 0 AND coordinate_version <> 0",
+                 full = NULL, md5 = NULL, sha1 = NULL, algo = 'blake3', evidence_invalidated = 1 \
+                 WHERE location_id = ?1 AND dev = ?6 AND ino = ?7 AND ino <> 0 AND coordinate_version <> 0",
+            )
+            .map_err(db_err)?;
+        let mut touch_links = tx
+            .prepare_cached(
+                "UPDATE files SET dev = ?2 WHERE location_id = ?1 AND dev = ?3 AND ino = ?4 \
+                 AND ino <> 0 AND coordinate_version <> 0",
             )
             .map_err(db_err)?;
         let mut invalidated_links = Vec::new();
+        let mut dev_updates = Vec::new();
         for f in &listing.files {
             if progress.cancelled() {
                 break;
@@ -2159,13 +2196,18 @@ fn scan_opened_remote(
                     } else {
                         // Correcting or learning st_dev is metadata maintenance,
                         // not evidence that the bytes changed: keep the digest.
+                        // The unchanged row itself proves continuity of this inode
+                        // across the device-number change, so every already indexed
+                        // hardlink alias of the old (dev, ino) follows the same
+                        // renumbering instead of splitting into phantom copies.
                         touch_dev
                             .execute(params![loc, f.path, dev, gen, COORDINATE_VERSION_CURRENT])
                             .map_err(db_err)?;
+                        dev_updates.push((dev, odev, oino));
                     }
                     sum.unchanged += 1;
                 }
-                Some(_) => {
+                Some((_, _, odev, oino)) => {
                     reset
                         .execute(params![
                             loc,
@@ -2178,15 +2220,27 @@ fn scan_opened_remote(
                             COORDINATE_VERSION_CURRENT
                         ])
                         .map_err(db_err)?;
-                    invalidated_links.push((size, mtime, dev, ino));
+                    invalidated_links.push((size, mtime, dev, ino, dev, ino));
+                    if oino == ino && odev != dev {
+                        invalidated_links.push((size, mtime, dev, ino, odev, oino));
+                    }
                     sum.changed += 1;
                 }
             }
         }
-        for (size, mtime, dev, ino) in invalidated_links {
-            reset_links
-                .execute(params![loc, size, mtime, dev, ino])
-                .map_err(db_err)?;
+        for (new_dev, old_dev, ino) in dev_updates {
+            for link_loc in &link_locations {
+                touch_links
+                    .execute(params![link_loc, new_dev, old_dev, ino])
+                    .map_err(db_err)?;
+            }
+        }
+        for (size, mtime, dev, ino, key_dev, key_ino) in invalidated_links {
+            for link_loc in &link_locations {
+                reset_links
+                    .execute(params![link_loc, size, mtime, dev, ino, key_dev, key_ino])
+                    .map_err(db_err)?;
+            }
         }
     }
     sum.complete = listing.complete && !progress.cancelled();
@@ -2260,15 +2314,14 @@ fn scan_opened_remote(
         // Only while the row is still the listed file.
         let mut set = tx
             .prepare_cached(
-                "UPDATE files SET full = ?3, algo = ?4 WHERE location_id = ?1 AND path = ?2 \
+                "UPDATE files SET full = ?3, algo = ?4, evidence_invalidated = 0 \
+                 WHERE location_id = ?1 AND path = ?2 \
                  AND size = ?5 AND mtime_ns = ?6 AND dev = ?7 AND ino = ?8",
             )
             .map_err(db_err)?;
-        let mut set_links = tx
+        let mut mark_failed = tx
             .prepare_cached(
-                "UPDATE files SET size = ?4, mtime_ns = ?5, full = ?6, algo = ?7, sample = NULL, \
-                 md5 = NULL, sha1 = NULL WHERE location_id = ?1 AND dev = ?2 AND ino = ?3 \
-                 AND ino <> 0 AND coordinate_version <> 0",
+                "UPDATE files SET evidence_invalidated = 1 WHERE location_id = ?1 AND path = ?2",
             )
             .map_err(db_err)?;
         for (i, ((path, size, mtime, dev, ino), d)) in pending.iter().zip(digests).enumerate() {
@@ -2282,11 +2335,8 @@ fn scan_opened_remote(
                     .execute(params![loc, path, d, algo.as_str(), size, mtime, dev, ino])
                     .map_err(db_err)? as u64;
                 hashed += updated;
-                if updated != 0 {
-                    set_links
-                        .execute(params![loc, dev, ino, size, mtime, d, algo.as_str()])
-                        .map_err(db_err)?;
-                }
+            } else {
+                mark_failed.execute(params![loc, path]).map_err(db_err)?;
             }
         }
     }

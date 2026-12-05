@@ -1242,7 +1242,8 @@ mod unix {
             .env("DISKGHOST_SSH", d.join("fake-ssh"))
             .env("DISKGHOST_ADB", d.join("fake-adb"))
             .env("FAKE_SSH_DOWN", d.join("host-down"))
-            .env("FAKE_ADB_DOWN", d.join("adb-down"));
+            .env("FAKE_ADB_DOWN", d.join("adb-down"))
+            .env("FAKE_DEV_STATE", d.join("dev-state"));
         let remote_bin = d.join("remote-bin");
         if remote_bin.is_dir() {
             cmd.env("FAKE_REMOTE_BIN", remote_bin);
@@ -1715,6 +1716,21 @@ mod unix {
         )
         .unwrap();
         std::fs::set_permissions(&find, std::fs::Permissions::from_mode(0o755)).unwrap();
+        let stat = remote_bin.join("stat");
+        std::fs::write(
+            &stat,
+            "#!/bin/sh\n\
+             if [ \"$1\" = \"-c\" ] && [ \"$2\" = \"%s %Y %d %i\" ]; then\n\
+               out=$(/usr/bin/stat \"$@\") || exit\n\
+               dev=$(cat \"$FAKE_DEV_STATE\") || exit\n\
+               printf '%s\\n' \"$out\" | awk -v dev=\"$dev\" '{print $1, $2, dev, $4}'\n\
+               exit 0\n\
+             fi\n\
+             exec /usr/bin/stat \"$@\"\n",
+        )
+        .unwrap();
+        std::fs::set_permissions(&stat, std::fs::Permissions::from_mode(0o755)).unwrap();
+        std::fs::write(d.join("dev-state"), "100\n").unwrap();
 
         let remote = std::fs::canonicalize(&d).unwrap().join("remote");
         let outside_dir = remote.join(outside_name);
@@ -1758,11 +1774,15 @@ mod unix {
             let conn = rusqlite::Connection::open(&db).unwrap();
             let mut st = conn
                 .prepare(
-                    "SELECT path, full FROM files WHERE algo = 'md5' AND path LIKE '%shared.bin' ORDER BY path",
+                    "SELECT path, full, dev FROM files WHERE algo = 'md5' AND path LIKE '%shared.bin' ORDER BY path",
                 )
                 .unwrap();
             st.query_map([], |r| {
-                Ok((r.get::<_, String>(0)?, r.get::<_, Option<Vec<u8>>>(1)?))
+                Ok((
+                    r.get::<_, String>(0)?,
+                    r.get::<_, Option<Vec<u8>>>(1)?,
+                    r.get::<_, i64>(2)?,
+                ))
             })
             .unwrap()
             .map(Result::unwrap)
@@ -1770,11 +1790,14 @@ mod unix {
         };
         let before = digests();
         assert_eq!(before.len(), 2, "{before:?}");
-        assert!(before.iter().all(|(_, d)| d.is_some()), "{before:?}");
+        assert!(before.iter().all(|(_, d, _)| d.is_some()), "{before:?}");
         assert_eq!(before[0].1, before[1].1, "{before:?}");
+        assert_eq!(before[0].2, 100, "{before:?}");
+        assert_eq!(before[1].2, 100, "{before:?}");
 
         std::fs::write(&inside, b"bbbb").unwrap();
         set_time(200_000_000);
+        std::fs::write(d.join("dev-state"), "200\n").unwrap();
         let out = remote_cmd(
             &d,
             &[
@@ -1788,11 +1811,16 @@ mod unix {
         );
         let after = digests();
         assert_eq!(after.len(), 2, "{after:?}");
-        assert!(after.iter().all(|(_, d)| d.is_some()), "{after:?}");
+        assert!(after.iter().all(|(_, d, _)| d.is_some()), "{after:?}");
         assert_eq!(
             after[0].1, after[1].1,
             "aliases of one inode must share one digest: {after:?}"
         );
+        assert_eq!(
+            after[0].2, 200,
+            "device-number churn split alias reconciliation: {after:?}"
+        );
+        assert_eq!(after[1].2, 200, "{after:?}");
         assert_ne!(
             after[0].1, before[0].1,
             "the fresh bytes were not rehashed: before={before:?} after={after:?}"

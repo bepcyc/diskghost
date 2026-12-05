@@ -439,7 +439,7 @@ pub(crate) fn compute_groups(
         let mut cannot_compare: BTreeSet<usize> = members
             .iter()
             .copied()
-            .filter(|&p| evidence_conflict(&phys[p]))
+            .filter(|&p| evidence_conflict(&phys[p]) || phys[p].evidence_invalidated)
             .collect();
         if algos.len() > 1 && undecidable_here {
             cannot_compare.extend(classed);
@@ -596,6 +596,10 @@ pub(crate) struct Row {
     /// Its time was too close to the scan or read that recorded it to trust
     /// an unchanged `stat` (see [`crate::index::RACY_WINDOW_NS`]).
     pub(crate) racy: bool,
+    /// A scan reset prior digest evidence and no replacement whole-file
+    /// evidence is known. This must not become a probable duplicate: the
+    /// state is ignorance after evidence withdrawal, not similarity.
+    pub(crate) evidence_invalidated: bool,
 }
 
 fn hash32(b: Option<Vec<u8>>) -> Option<[u8; 32]> {
@@ -612,7 +616,7 @@ fn load_colliding(idx: &Index, min: u64, at: &HashMap<i64, usize>) -> io::Result
     let mut st = idx
         .conn
         .prepare(&format!(
-            "SELECT f.location_id, f.path, f.size, f.mtime_ns, f.dev, f.ino, f.sample, f.full, f.algo, f.racy, f.md5, f.sha1 \
+            "SELECT f.location_id, f.path, f.size, f.mtime_ns, f.dev, f.ino, f.sample, f.full, f.algo, f.racy, f.md5, f.sha1, f.evidence_invalidated \
                  FROM files f JOIN locations l ON l.id = f.location_id \
                  WHERE f.size >= ?1 AND {NOT_QUARANTINED} \
                    AND (f.coordinate_version <> 0 OR (l.host NOT LIKE 'ssh://%' AND l.host NOT LIKE 'adb://%')) \
@@ -639,12 +643,13 @@ fn load_colliding(idx: &Index, min: u64, at: &HashMap<i64, usize>) -> io::Result
                 r.get::<_, bool>(9)?,
                 r.get::<_, Option<Vec<u8>>>(10)?,
                 r.get::<_, Option<Vec<u8>>>(11)?,
+                r.get::<_, bool>(12)?,
             ))
         })
         .map_err(db_err)?;
     let mut out = Vec::new();
     for row in rows {
-        let (loc, path, size, mtime, dev, ino, sample, full, algo, racy, md5, sha1) =
+        let (loc, path, size, mtime, dev, ino, sample, full, algo, racy, md5, sha1, invalidated) =
             row.map_err(db_err)?;
         let Some(&loc) = at.get(&loc) else { continue };
         let algo = HashAlgo::parse(&algo).unwrap_or(HashAlgo::Blake3);
@@ -673,6 +678,7 @@ fn load_colliding(idx: &Index, min: u64, at: &HashMap<i64, usize>) -> io::Result
             excluded: false,
             dirty: false,
             racy,
+            evidence_invalidated: invalidated,
         });
     }
     Ok(out)
@@ -828,6 +834,9 @@ pub(crate) struct Phys {
     pub(crate) available: bool,
     /// On a remote host.
     pub(crate) remote: bool,
+    /// Any indexed name of this inode had digest evidence withdrawn and no
+    /// replacement whole-file evidence is known.
+    pub(crate) evidence_invalidated: bool,
     pub(crate) excluded: bool,
 }
 
@@ -921,7 +930,7 @@ fn evidence_conflict(ph: &Phys) -> bool {
 }
 
 fn physical(locs: &[Loc], rows: &[Row]) -> Vec<Phys> {
-    let mut at: HashMap<(&str, u64, u64, &str), usize> = HashMap::new();
+    let mut at: HashMap<(&str, u64, u64, &str, bool), usize> = HashMap::new();
     let mut out: Vec<Phys> = Vec::new();
     for (i, r) in rows.iter().enumerate() {
         if r.excluded {
@@ -932,9 +941,19 @@ fn physical(locs: &[Loc], rows: &[Row]) -> Vec<Phys> {
         // values on such filesystems are noise, not physical identity.
         let ino = if locs[r.loc].ino_stable { r.ino } else { 0 };
         let key = if ino == 0 {
-            (locs[r.loc].uuid.as_str(), r.dev, 0, r.path.as_str())
+            (locs[r.loc].uuid.as_str(), r.dev, 0, r.path.as_str(), false)
         } else {
-            (filesystem_of(&locs[r.loc].uuid), r.dev, ino, "")
+            // Withdrawn evidence stays in its own evidence class. It may
+            // describe the same inode, but it must neither contaminate nor
+            // be resealed by a freshly hashed alias merely because stale
+            // coordinates once matched it.
+            (
+                filesystem_of(&locs[r.loc].uuid),
+                r.dev,
+                ino,
+                "",
+                r.evidence_invalidated,
+            )
         };
         let available = locs[r.loc].available;
         match at.get(&key) {
@@ -942,6 +961,7 @@ fn physical(locs: &[Loc], rows: &[Row]) -> Vec<Phys> {
                 let ph = &mut out[p];
                 ph.rows.push(i);
                 ph.available |= available;
+                ph.evidence_invalidated |= r.evidence_invalidated;
                 let (sample, full, alt) = (r.sample, r.full, r.alt.clone());
                 merge_digest32(&mut ph.sample, &mut ph.sample_conflict, sample);
                 merge_digest32(&mut ph.full, &mut ph.full_conflict, full);
@@ -972,6 +992,7 @@ fn physical(locs: &[Loc], rows: &[Row]) -> Vec<Phys> {
                     extra_conflicts: BTreeSet::new(),
                     available,
                     remote: locs[r.loc].remote,
+                    evidence_invalidated: r.evidence_invalidated,
                     excluded: false,
                 });
             }
@@ -1377,6 +1398,7 @@ fn group_bucket(phys: &[Phys], members: &[usize]) -> Vec<Draft> {
                 && ph.alt.is_none()
                 && ph.extra.is_empty()
                 && !evidence_conflict(ph)
+                && !ph.evidence_invalidated
                 && (!ph.available || ph.remote)
         })
         .collect();
