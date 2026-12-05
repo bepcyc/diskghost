@@ -12,7 +12,7 @@
 //! disk fills one location, and each scan only answers for the subtree it
 //! walked.
 //!
-//! # Schema (version 13, `PRAGMA user_version`)
+//! # Schema (version 14, `PRAGMA user_version`)
 //!
 //! ```sql
 //! meta      (key TEXT PRIMARY KEY, value INTEGER NOT NULL)
@@ -52,7 +52,11 @@
 //!                          -- 0 = unknown, positive = btrfs subvolume/tree id
 //!            subvol_uuid TEXT,   -- v13: exact btrfs subvolume UUID for positive ids
 //!            PRIMARY KEY (location_id, path)) WITHOUT ROWID
-//! INDEX files_size ON files(size); INDEX files_full ON files(full)
+//! INDEX files_size ON files(size); INDEX files_full ON files(full);
+//! INDEX files_location_ino ON files(location_id, ino)
+//!   WHERE ino <> 0 AND coordinate_version <> 0;  -- v14
+//! INDEX files_unknown_coordinates ON files(location_id)
+//!   WHERE coordinate_version = 0                 -- v14
 //! scan_roots (location_id → locations(id) ON DELETE CASCADE,  -- v3
 //!            path TEXT,                   -- relative to locations.root;
 //!                                         -- '' = the mountpoint itself
@@ -109,7 +113,7 @@ use crate::walk::{walk, MountEntry};
 use crate::{phase, Options, Progress};
 
 /// Schema version this build reads and writes.
-pub(crate) const SCHEMA_VERSION: i64 = 13;
+pub(crate) const SCHEMA_VERSION: i64 = 14;
 
 /// Coordinate generation written and validated by mountinfo-aware scanners.
 const COORDINATE_VERSION_CURRENT: i64 = 1;
@@ -270,6 +274,18 @@ ALTER TABLE files ADD COLUMN evidence_invalidated INTEGER NOT NULL DEFAULT 0
     r"
 ALTER TABLE files ADD COLUMN subvol INTEGER NOT NULL DEFAULT 0 CHECK (subvol >= -1);
 ALTER TABLE files ADD COLUMN subvol_uuid TEXT;
+",
+    // v14: remote inode evidence is a reverse lookup: a tiny scan must be
+    // able to find possible aliases in a large location without reading its
+    // whole backlog. Rows with no durable inode coordinate are excluded.
+    // The companion unknown-coordinate index is partial and normally tiny;
+    // without it even an existence check for legacy rows scanned the whole
+    // location once every scan.
+    r"
+CREATE INDEX files_location_ino ON files(location_id, ino)
+    WHERE ino <> 0 AND coordinate_version <> 0;
+CREATE INDEX files_unknown_coordinates ON files(location_id)
+    WHERE coordinate_version = 0;
 ",
 ];
 
@@ -2199,7 +2215,7 @@ fn scan_opened_remote(
             .map_err(db_err)?;
         let mut reset_links = tx
             .prepare_cached(
-                "UPDATE files SET size = ?2, mtime_ns = ?3, dev = ?4, ino = ?5, sample = NULL, \
+                "UPDATE files INDEXED BY files_location_ino SET size = ?2, mtime_ns = ?3, dev = ?4, ino = ?5, sample = NULL, \
                  full = NULL, md5 = NULL, sha1 = NULL, algo = 'blake3', evidence_invalidated = 1, \
                  subvol = ?8, subvol_uuid = ?9 WHERE location_id = ?1 AND (?8 > 0 OR dev = ?6) AND ino = ?7 \
                  AND ino <> 0 AND coordinate_version <> 0 AND (?8 = -1 OR (subvol = ?8 AND subvol_uuid = ?9))",
@@ -2207,18 +2223,22 @@ fn scan_opened_remote(
             .map_err(db_err)?;
         let mut invalidate_links = tx
             .prepare_cached(
-                "UPDATE files SET sample = NULL, full = NULL, md5 = NULL, sha1 = NULL, \
+                "UPDATE files INDEXED BY files_location_ino SET sample = NULL, full = NULL, md5 = NULL, sha1 = NULL, \
                  algo = 'blake3', evidence_invalidated = 1 \
                  WHERE location_id = ?1 AND ino = ?2 AND ino <> 0 AND coordinate_version <> 0 \
                  AND (?3 <= 0 OR subvol <= 0 OR subvol_uuid IS NULL OR subvol = ?3 \
                  OR length(subvol_uuid) <> 32 OR subvol_uuid GLOB '*[^0-9a-fA-F]*')",
             )
             .map_err(db_err)?;
+        // The redundant `IN` plus `INDEXED BY` keeps this reverse lookup on
+        // `files_location_ino`; SQLite otherwise prefers the location's primary-key
+        // scan and a tiny scan would cost the whole backlog.
         let mut invalidate_conflicting_links = tx
             .prepare_cached(
-                "UPDATE files SET sample = NULL, full = NULL, md5 = NULL, sha1 = NULL, \
+                "UPDATE files INDEXED BY files_location_ino SET sample = NULL, full = NULL, md5 = NULL, sha1 = NULL, \
                  algo = 'blake3', evidence_invalidated = 1 \
                  WHERE location_id = ?1 AND ino <> 0 AND coordinate_version <> 0 \
+                 AND ino IN (SELECT ino FROM temp.remote_inserted_links) \
                  AND EXISTS (\
                      SELECT 1 FROM temp.remote_inserted_links AS inserted \
                      WHERE inserted.ino = files.ino \
@@ -2236,7 +2256,7 @@ fn scan_opened_remote(
             .map_err(db_err)?;
         let mut touch_links = tx
             .prepare_cached(
-                "UPDATE files SET dev = ?2, subvol = ?5 WHERE location_id = ?1 AND (?5 > 0 OR dev = ?3) AND ino = ?4 \
+                "UPDATE files INDEXED BY files_location_ino SET dev = ?2, subvol = ?5 WHERE location_id = ?1 AND (?5 > 0 OR dev = ?3) AND ino = ?4 \
                  AND ino <> 0 AND coordinate_version <> 0 AND (?5 <= 0 OR (subvol = ?5 AND subvol_uuid IS ?6))",
             )
             .map_err(db_err)?;
@@ -4723,7 +4743,9 @@ mod tests {
             c.execute_batch("DROP TABLE IF EXISTS scan_roots").unwrap();
             // v5 and v6 added columns: take them away again, as v2 had none.
             c.execute_batch(
-                "ALTER TABLE locations DROP COLUMN transport; \
+                "DROP INDEX IF EXISTS files_location_ino; \
+                 DROP INDEX IF EXISTS files_unknown_coordinates; \
+                 ALTER TABLE locations DROP COLUMN transport; \
                  ALTER TABLE locations DROP COLUMN ino_stable; \
                  ALTER TABLE files DROP COLUMN racy; \
                  ALTER TABLE files DROP COLUMN ctime_ns; \
@@ -5374,12 +5396,65 @@ mod tests {
                 .query_row("PRAGMA foreign_keys", [], |r| r.get(0))
                 .unwrap();
             assert_eq!(fk, 1);
+            for index in ["files_location_ino", "files_unknown_coordinates"] {
+                let present: bool = idx
+                    .conn
+                    .query_row(
+                        "SELECT EXISTS(SELECT 1 FROM sqlite_master \
+                         WHERE type = 'index' AND name = ?1)",
+                        [index],
+                        |r| r.get(0),
+                    )
+                    .unwrap();
+                assert!(present, "{index} is created");
+            }
             write(&d.join("t/a"), b"x");
             scan(&idx, &d.join("t"));
             drop(idx);
             let idx = open_db(&d);
             assert_eq!(row_count(&idx), 1);
         }
+        #[test]
+        fn a_version_13_index_gains_the_coordinate_lookup_indexes() {
+            let d = tmpdir("migrate-v13-indexes");
+            let idx = open_db(&d);
+            write(&d.join("t/a"), b"x");
+            scan(&idx, &d.join("t"));
+            assert_eq!(row_count(&idx), 1);
+            drop(idx);
+
+            {
+                let c = Connection::open(d.join("db/index.db")).unwrap();
+                c.execute_batch(
+                    "DROP INDEX files_location_ino; \
+                     DROP INDEX files_unknown_coordinates; \
+                     UPDATE meta SET value = 13 WHERE key = 'schema_version';",
+                )
+                .unwrap();
+                c.pragma_update(None, "user_version", 13).unwrap();
+            }
+
+            let idx = open_db(&d);
+            let v: i64 = idx
+                .conn
+                .query_row("PRAGMA user_version", [], |r| r.get(0))
+                .unwrap();
+            assert_eq!(v, SCHEMA_VERSION);
+            assert_eq!(row_count(&idx), 1, "files survive the index migration");
+            for index in ["files_location_ino", "files_unknown_coordinates"] {
+                let present: bool = idx
+                    .conn
+                    .query_row(
+                        "SELECT EXISTS(SELECT 1 FROM sqlite_master \
+                         WHERE type = 'index' AND name = ?1)",
+                        [index],
+                        |r| r.get(0),
+                    )
+                    .unwrap();
+                assert!(present, "{index} is restored");
+            }
+        }
+
         #[test]
         fn scans_record_their_roots_listed_by_status_and_dropped_by_forget() {
             let d = tmpdir("scanroots");

@@ -2609,8 +2609,8 @@ fn a_tiny_remote_scan_in_a_large_location_does_not_scan_the_backlog() {
     {
         let mut ins = tx
             .prepare(
-                "INSERT INTO files (location_id, path, size, mtime_ns, dev, ino, seen) \
-                 VALUES (?1, ?2, ?3, 1, 0, ?4, 1)",
+                "INSERT INTO files (location_id, path, size, mtime_ns, dev, ino, seen, coordinate_version, subvol) \
+                 VALUES (?1, ?2, ?3, 1, 0, ?4, 1, 1, -1)",
             )
             .unwrap();
         for i in 0..50_000i64 {
@@ -2624,7 +2624,6 @@ fn a_tiny_remote_scan_in_a_large_location_does_not_scan_the_backlog() {
         }
     }
     tx.commit().unwrap();
-
     let sqlite_ops = Arc::new(AtomicUsize::new(0));
     let counted = sqlite_ops.clone();
     e.idx
@@ -2656,6 +2655,89 @@ fn a_tiny_remote_scan_in_a_large_location_does_not_scan_the_backlog() {
     assert!(
         ops < 20_000,
         "targeted remote scan SQLite work must not scale with the 50k-row backlog: ~{ops} VM ops"
+    );
+
+    h.put("/storage/target/new-file", b"new", T0 + 1);
+    sqlite_ops.store(0, AtomicOrdering::Relaxed);
+    let counted_insert = sqlite_ops.clone();
+    e.idx
+        .conn
+        .progress_handler(
+            100,
+            Some(move || {
+                counted_insert.fetch_add(1, AtomicOrdering::Relaxed);
+                false
+            }),
+        )
+        .unwrap();
+    let inserted = e.add_remote(url, &h).unwrap();
+    e.idx
+        .conn
+        .progress_handler(0, None::<fn() -> bool>)
+        .unwrap();
+    assert_eq!(
+        (
+            inserted.seen,
+            inserted.unchanged,
+            inserted.new,
+            inserted.changed,
+            inserted.hashed
+        ),
+        (6, 5, 1, 0, Some(0))
+    );
+    let inserted_ino: i64 = e
+        .idx
+        .conn
+        .query_row(
+            "SELECT ino FROM files WHERE location_id = ?1 AND path = 'target/new-file'",
+            [loc],
+            |r| r.get(0),
+        )
+        .unwrap();
+    assert_ne!(inserted_ino, 0, "the inserted row exercises inode lookup");
+    let insert_ops = sqlite_ops.load(AtomicOrdering::Relaxed) * 100;
+    assert!(
+        insert_ops < 20_000,
+        "a scan inserting one row must use the inode index rather than scan the 50k-row backlog: ~{insert_ops} VM ops"
+    );
+
+    h.put_ino(
+        "/storage/target/new-file",
+        b"changed",
+        T0 + 2,
+        inserted_ino as u64,
+    );
+    sqlite_ops.store(0, AtomicOrdering::Relaxed);
+    let counted_change = sqlite_ops.clone();
+    e.idx
+        .conn
+        .progress_handler(
+            100,
+            Some(move || {
+                counted_change.fetch_add(1, AtomicOrdering::Relaxed);
+                false
+            }),
+        )
+        .unwrap();
+    let changed = e.add_remote(url, &h).unwrap();
+    e.idx
+        .conn
+        .progress_handler(0, None::<fn() -> bool>)
+        .unwrap();
+    assert_eq!(
+        (
+            changed.seen,
+            changed.unchanged,
+            changed.new,
+            changed.changed,
+            changed.hashed
+        ),
+        (6, 5, 0, 1, Some(0))
+    );
+    let change_ops = sqlite_ops.load(AtomicOrdering::Relaxed) * 100;
+    assert!(
+        change_ops < 20_000,
+        "a scan changing one row must use the inode index rather than scan the 50k-row backlog: ~{change_ops} VM ops"
     );
     let backlog: i64 = e
         .idx
