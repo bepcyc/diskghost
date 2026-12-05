@@ -329,7 +329,7 @@ const LOCAL_SIZE_ROWS_SQL: &str = concat!(
 /// digest. `files_size` covers `(size, location_id, path)` in this WITHOUT
 /// ROWID table, so rows of other sizes and other locations are never visited.
 const REMOTE_SIZE_ROWS_SQL: &str = concat!(
-    "SELECT path, size, mtime_ns, ino FROM files INDEXED BY files_size ",
+    "SELECT path, size, mtime_ns, dev, ino FROM files INDEXED BY files_size ",
     "WHERE size = ?1 AND location_id = ?2 ",
     "AND full IS NULL AND sample IS NULL"
 );
@@ -1577,50 +1577,70 @@ fn scan_opened_remote(
     {
         let mut get = tx
             .prepare_cached(
-                "SELECT size, mtime_ns, ino FROM files WHERE location_id = ?1 AND path = ?2",
+                "SELECT size, mtime_ns, dev, ino FROM files WHERE location_id = ?1 AND path = ?2",
             )
             .map_err(db_err)?;
         let mut insert = tx
             .prepare_cached(
                 "INSERT INTO files (location_id, path, size, mtime_ns, dev, ino, seen) \
-                 VALUES (?1, ?2, ?3, ?4, 0, ?5, ?6)",
+                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)",
             )
             .map_err(db_err)?;
         let mut touch = tx
             .prepare_cached("UPDATE files SET seen = ?3 WHERE location_id = ?1 AND path = ?2")
             .map_err(db_err)?;
+        let mut touch_dev = tx
+            .prepare_cached(
+                "UPDATE files SET dev = ?3, seen = ?4 WHERE location_id = ?1 AND path = ?2",
+            )
+            .map_err(db_err)?;
         let mut reset = tx
             .prepare_cached(
-                "UPDATE files SET size = ?3, mtime_ns = ?4, dev = 0, ino = ?5, sample = NULL, \
-                 full = NULL, algo = 'blake3', seen = ?6 WHERE location_id = ?1 AND path = ?2",
+                "UPDATE files SET size = ?3, mtime_ns = ?4, dev = ?5, ino = ?6, sample = NULL, \
+                 full = NULL, algo = 'blake3', seen = ?7 WHERE location_id = ?1 AND path = ?2",
             )
             .map_err(db_err)?;
         for f in &listing.files {
             if progress.cancelled() {
                 break;
             }
-            let (size, mtime, ino) = (to_sql(f.size), to_sql(f.mtime_ns), to_sql(f.ino));
+            let (size, mtime, dev, ino) = (
+                to_sql(f.size),
+                to_sql(f.mtime_ns),
+                to_sql(f.dev),
+                to_sql(f.ino),
+            );
             sum.seen += 1;
-            let old: Option<(i64, i64, i64)> = get
+            let old: Option<(i64, i64, i64, i64)> = get
                 .query_row(params![loc, f.path], |r| {
-                    Ok((r.get(0)?, r.get(1)?, r.get(2)?))
+                    Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?))
                 })
                 .optional()
                 .map_err(db_err)?;
             match old {
                 None => {
                     insert
-                        .execute(params![loc, f.path, size, mtime, ino, gen])
+                        .execute(params![loc, f.path, size, mtime, dev, ino, gen])
                         .map_err(db_err)?;
                     sum.new += 1;
                 }
-                Some(o) if o == (size, mtime, ino) => {
-                    touch.execute(params![loc, f.path, gen]).map_err(db_err)?;
+                Some((osize, omtime, odev, oino))
+                    if (osize, omtime, oino) == (size, mtime, ino) =>
+                {
+                    if odev == dev {
+                        touch.execute(params![loc, f.path, gen]).map_err(db_err)?;
+                    } else {
+                        // Correcting or learning st_dev is metadata maintenance,
+                        // not evidence that the bytes changed: keep the digest.
+                        touch_dev
+                            .execute(params![loc, f.path, dev, gen])
+                            .map_err(db_err)?;
+                    }
                     sum.unchanged += 1;
                 }
                 Some(_) => {
                     reset
-                        .execute(params![loc, f.path, size, mtime, ino, gen])
+                        .execute(params![loc, f.path, size, mtime, dev, ino, gen])
                         .map_err(db_err)?;
                     sum.changed += 1;
                 }
@@ -1632,6 +1652,36 @@ fn scan_opened_remote(
         sum.vanished = drop_vanished(&tx, loc, gen, &prefix, &[]).map_err(db_err)? as u64;
     }
     tx.commit().map_err(db_err)?;
+
+    // Before mountinfo-aware resolution, GNU `stat -c %m` could mistake an
+    // unmounted btrfs subvolume boundary for a mountpoint and write a second
+    // location `<fsid>@mount:<scan root>` for the same filesystem. Once the
+    // same root resolves to its real namespace, that exact superseded row is
+    // index debris and is removed; file bytes are never touched.
+    if let Some(fsid) = rr.fsid.as_deref() {
+        let legacy = format!(
+            "{scheme}://{host}/{fsid}@mount:{}",
+            crate::mountinfo::encode_path_bytes(rr.root.as_bytes())
+        );
+        if legacy != uuid {
+            let old: Option<(i64, String, String)> = idx
+                .conn
+                .query_row(
+                    "SELECT id, root, host FROM locations WHERE uuid = ?1",
+                    [&legacy],
+                    |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
+                )
+                .optional()
+                .map_err(db_err)?;
+            if old.is_some_and(|(_, root, old_host)| {
+                root == rr.root && old_host == format!("{scheme}://{host}")
+            }) {
+                idx.conn
+                    .execute("DELETE FROM locations WHERE uuid = ?1", [&legacy])
+                    .map_err(db_err)?;
+            }
+        }
+    }
     if progress.cancelled() {
         return Ok(sum);
     }
@@ -1667,10 +1717,10 @@ fn scan_opened_remote(
         let mut set = tx
             .prepare_cached(
                 "UPDATE files SET full = ?3, algo = ?4 WHERE location_id = ?1 AND path = ?2 \
-                 AND size = ?5 AND mtime_ns = ?6 AND ino = ?7",
+                 AND size = ?5 AND mtime_ns = ?6 AND dev = ?7 AND ino = ?8",
             )
             .map_err(db_err)?;
-        for (i, ((path, size, mtime, ino), d)) in pending.iter().zip(digests).enumerate() {
+        for (i, ((path, size, mtime, dev, ino), d)) in pending.iter().zip(digests).enumerate() {
             // The agent and trailing shell-unsafe paths had no batch callback.
             if i >= processed {
                 progress.files.fetch_add(1, Ordering::Relaxed);
@@ -1678,7 +1728,7 @@ fn scan_opened_remote(
             }
             if let Some(d) = d {
                 hashed += set
-                    .execute(params![loc, path, d, algo.as_str(), size, mtime, ino])
+                    .execute(params![loc, path, d, algo.as_str(), size, mtime, dev, ino])
                     .map_err(db_err)? as u64;
             }
         }
@@ -1693,11 +1743,13 @@ fn scan_opened_remote(
 /// those sizes (the other half of the collision). The first lookup of each
 /// size is a bounded `files_size` probe, so a tiny scan never plans the whole
 /// remote filesystem or the whole global index.
+type RemotePendingRow = (String, i64, i64, i64, i64);
+
 fn remote_pending(
     conn: &Connection,
     loc: i64,
     prefix: &str,
-) -> rusqlite::Result<Vec<(String, i64, i64, i64)>> {
+) -> rusqlite::Result<Vec<RemotePendingRow>> {
     let mut out = BTreeMap::new();
     let mut sized = HashSet::new();
     let mut collision_by_size = HashMap::new();
@@ -1715,17 +1767,17 @@ fn remote_pending(
         }
         let mut st = conn.prepare(REMOTE_SIZE_ROWS_SQL)?;
         let rows = st.query_map(params![c.size, loc], |r| {
-            Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?))
+            Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?))
         })?;
         for row in rows {
-            let (path, size, mtime_ns, ino) = row?;
-            out.entry(path).or_insert((size, mtime_ns, ino));
+            let (path, size, mtime_ns, dev, ino) = row?;
+            out.entry(path).or_insert((size, mtime_ns, dev, ino));
         }
         Ok(())
     })?;
     Ok(out
         .into_iter()
-        .map(|(path, (size, mtime_ns, ino))| (path, size, mtime_ns, ino))
+        .map(|(path, (size, mtime_ns, dev, ino))| (path, size, mtime_ns, dev, ino))
         .collect())
 }
 

@@ -8,6 +8,8 @@
 pub(crate) struct MountEntry {
     /// Kernel mount id (mountinfo field 1).
     pub(crate) id: u64,
+    /// Kernel mount id of the mount this one is attached to (field 2).
+    pub(crate) parent: u64,
     /// Filesystem-relative subtree exposed at `point` (`/` for a whole
     /// filesystem, `/subtree` for a bind of one), as raw path bytes.
     pub(crate) root: Vec<u8>,
@@ -75,10 +77,12 @@ pub(crate) fn parse(info: &[u8]) -> Vec<MountEntry> {
                 return None;
             }
             let id = std::str::from_utf8(f[0]).ok()?.parse().ok()?;
+            let parent = std::str::from_utf8(f[1]).ok()?.parse().ok()?;
             let root = unescape(f[3]);
             let point = unescape(f[4]);
             (root.starts_with(b"/") && point.starts_with(b"/")).then_some(MountEntry {
                 id,
+                parent,
                 root,
                 point,
             })
@@ -93,6 +97,113 @@ pub(crate) fn root_at(info: &[u8], mountpoint: &str) -> Option<String> {
         .rev()
         .find(|e| e.point == mountpoint.as_bytes())
         .map(|e| encode_path_bytes(&e.root))
+}
+
+/// Whether `path` is `point` or below it, in whole path components.
+fn under_bytes(path: &[u8], point: &[u8]) -> bool {
+    point == b"/"
+        || path == point
+        || (path.len() > point.len()
+            && path.starts_with(point)
+            && path.get(point.len()) == Some(&b'/'))
+}
+
+/// The visibility states of a mount table, resolved through parent ids.
+///
+/// Line order is not authoritative: `mount --move` and propagation can
+/// reorder it. A mount hidden by an overmount remains in mountinfo together
+/// with its children; the kernel links each overmount to the mount it covers
+/// as its parent at the same mountpoint. `visible` is therefore a topology
+/// question, not a lexical longest-prefix question.
+fn visibility(entries: &[MountEntry]) -> std::collections::HashMap<u64, bool> {
+    use std::collections::{HashMap, HashSet};
+    let by_id: HashMap<u64, &MountEntry> = entries.iter().map(|e| (e.id, e)).collect();
+    let covered: HashSet<u64> = entries
+        .iter()
+        .filter_map(|child| {
+            by_id
+                .get(&child.parent)
+                .filter(|parent| parent.point == child.point)
+                .map(|_| child.parent)
+        })
+        .collect();
+    let mut vis = HashMap::new();
+    let mut ctx = HashMap::new();
+
+    fn context_visible(
+        id: u64,
+        by_id: &HashMap<u64, &MountEntry>,
+        covered: &HashSet<u64>,
+        vis: &mut HashMap<u64, bool>,
+        ctx: &mut HashMap<u64, bool>,
+        stack: &mut HashSet<(u64, bool)>,
+    ) -> bool {
+        if let Some(v) = ctx.get(&id) {
+            return *v;
+        }
+        if !stack.insert((id, true)) {
+            return false;
+        }
+        let Some(e) = by_id.get(&id) else {
+            stack.remove(&(id, true));
+            return true;
+        };
+        let out = if e.parent == id {
+            true
+        } else if let Some(parent) = by_id.get(&e.parent) {
+            if parent.point == e.point {
+                context_visible(parent.id, by_id, covered, vis, ctx, stack)
+            } else {
+                visible(parent.id, by_id, covered, vis, ctx, stack)
+            }
+        } else {
+            true
+        };
+        stack.remove(&(id, true));
+        ctx.insert(id, out);
+        out
+    }
+
+    fn visible(
+        id: u64,
+        by_id: &HashMap<u64, &MountEntry>,
+        covered: &HashSet<u64>,
+        vis: &mut HashMap<u64, bool>,
+        ctx: &mut HashMap<u64, bool>,
+        stack: &mut HashSet<(u64, bool)>,
+    ) -> bool {
+        if let Some(v) = vis.get(&id) {
+            return *v;
+        }
+        if !stack.insert((id, false)) {
+            return false;
+        }
+        let out = !covered.contains(&id) && context_visible(id, by_id, covered, vis, ctx, stack);
+        stack.remove(&(id, false));
+        vis.insert(id, out);
+        out
+    }
+
+    let mut stack = HashSet::new();
+    for e in entries {
+        visible(e.id, &by_id, &covered, &mut vis, &mut ctx, &mut stack);
+    }
+    vis
+}
+
+/// The visible mount entry covering `path`, if mountinfo proves one.
+///
+/// This is the shell tier's approximation of the agent's statx mount-id
+/// answer. It deliberately ignores hidden entries left behind by an
+/// overmount; without that, a longer hidden mountpoint can impersonate the
+/// filesystem an accessible path really belongs to.
+pub(crate) fn visible_covering(info: &[u8], path: &[u8]) -> Option<MountEntry> {
+    let entries = parse(info);
+    let vis = visibility(&entries);
+    entries
+        .into_iter()
+        .filter(|e| vis.get(&e.id).copied().unwrap_or(false) && under_bytes(path, &e.point))
+        .max_by_key(|e| (e.point.len(), e.id))
 }
 
 /// The entry with exactly this kernel mount id.
@@ -123,6 +234,33 @@ mod tests {
         let info = b"1 0 0:1 /alpha /mnt rw - tmpfs tmpfs rw\n\
                      2 1 0:1 /beta /mnt rw - tmpfs tmpfs rw\n";
         assert_eq!(root_at(info, "/mnt").as_deref(), Some("%2Fbeta"));
+    }
+
+    #[test]
+    fn an_overmount_hides_its_child_even_when_its_name_is_longer() {
+        let info = b"1 0 0:1 / / rw - tmpfs tmpfs rw\n\
+                     2 1 0:2 / /mnt rw - tmpfs tmpfs rw\n\
+                     3 2 0:3 / /mnt/sub rw - tmpfs tmpfs rw\n\
+                     4 2 0:4 / /mnt rw - tmpfs tmpfs rw\n";
+        assert_eq!(
+            visible_covering(info, b"/mnt/sub/file").map(|e| e.id),
+            Some(4),
+            "the accessible outer overmount, not hidden mount 3"
+        );
+        assert_eq!(
+            visible_covering(info, b"/mnt/other/file").map(|e| e.id),
+            Some(4)
+        );
+        assert_eq!(visible_covering(info, b"/elsewhere").map(|e| e.id), Some(1));
+    }
+
+    #[test]
+    fn an_overmount_chain_keeps_only_the_top_visible() {
+        let info = b"1 0 0:1 / / rw - tmpfs tmpfs rw\n\
+                     2 1 0:2 / /mnt rw - tmpfs tmpfs rw\n\
+                     3 2 0:3 / /mnt rw - tmpfs tmpfs rw\n\
+                     4 3 0:4 / /mnt rw - tmpfs tmpfs rw\n";
+        assert_eq!(visible_covering(info, b"/mnt/x").map(|e| e.id), Some(4));
     }
 
     #[test]

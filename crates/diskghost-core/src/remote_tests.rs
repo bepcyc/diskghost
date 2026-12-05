@@ -182,18 +182,21 @@ fn gnu_find_printf_output_is_parsed_exactly() {
                 path: "a.bin".into(),
                 size: 12,
                 mtime_ns: 1_700_000_000_123_456_789,
+                dev: 0,
                 ino: 77
             },
             RemoteFile {
                 path: "sub/tab\there".into(),
                 size: 0,
                 mtime_ns: 1_700_000_001_000_000_000,
+                dev: 0,
                 ino: 78
             },
             RemoteFile {
                 path: "new\nline".into(),
                 size: 5,
                 mtime_ns: 1_700_000_002_500_000_000,
+                dev: 0,
                 ino: 79
             },
         ]
@@ -307,17 +310,135 @@ fn the_root_is_resolved_with_its_mountpoint_in_the_same_call() {
 }
 
 #[test]
-fn a_root_with_a_newline_is_refused_not_cut_short() {
-    // `pwd -P` is line-framed: "/storage/a\nb" must not resolve to the
-    // different folder "/storage/a".
+fn roots_with_newline_or_carriage_return_resolve_byte_exactly() {
+    // Line framing would cut a newline and Rust `str::lines` would strip a
+    // trailing CR; both turn one POSIX folder into another. NUL framing must
+    // preserve them exactly.
     let h = FakeHost::linux().with_mount(Some("/storage"));
     h.put("/storage/a/x", b"x", T0);
     h.put("/storage/a\nb/y", b"y", T0);
+    h.put("/storage/r\rz/z", b"z", T0);
     let c = caps(&h);
-    assert!(resolve_root(&h, &c, "/storage/a\nb").is_err());
+    assert_eq!(
+        resolve_root(&h, &c, "/storage/a\nb").unwrap().root,
+        "/storage/a\nb"
+    );
+    assert_eq!(
+        resolve_root(&h, &c, "/storage/r\rz").unwrap().root,
+        "/storage/r\rz"
+    );
     assert_eq!(
         resolve_root(&h, &c, "/storage/a").unwrap().root,
         "/storage/a"
+    );
+}
+
+#[test]
+fn a_fixed_btrfs_shell_scan_removes_the_superseded_fake_mount_location() {
+    let scan = "/storage/remote";
+    let h = FakeHost::linux()
+        .with_mount(Some("/"))
+        .with_gnu_stat_mount_for_test(scan);
+    h.put(&format!("{scan}/f.bin"), b"f", T0);
+    let e = Estate::new("remote-btrfs-stale-location");
+    let legacy_uuid = "ssh://dg-test/a1b2c3d4@mount:%2Fstorage%2Fremote";
+    e.idx
+        .conn
+        .execute(
+            "INSERT INTO locations (uuid, host, root, online, transport)              VALUES (?1, 'ssh://dg-test', ?2, 1, 'shell')",
+            rusqlite::params![legacy_uuid, scan],
+        )
+        .unwrap();
+    let legacy_loc: i64 = e
+        .idx
+        .conn
+        .query_row(
+            "SELECT id FROM locations WHERE uuid = ?1",
+            [legacy_uuid],
+            |r| r.get(0),
+        )
+        .unwrap();
+    e.idx
+        .conn
+        .execute(
+            "INSERT INTO files (location_id, path, size, mtime_ns, dev, ino, seen)              VALUES (?1, 'remote/f.bin', 1, 1, 0, 1, 1)",
+            [legacy_loc],
+        )
+        .unwrap();
+
+    e.add_remote("ssh://dg-test//storage/remote", &h).unwrap();
+    let rows: Vec<(String, i64)> = e
+        .idx
+        .conn
+        .prepare("SELECT uuid, (SELECT COUNT(*) FROM files f WHERE f.location_id = locations.id) FROM locations")
+        .unwrap()
+        .query_map([], |r| Ok((r.get(0)?, r.get(1)?)))
+        .unwrap()
+        .map(|r| r.unwrap())
+        .collect();
+    assert_eq!(rows, [(UUID.to_string(), 1)]);
+}
+
+#[test]
+#[cfg(unix)]
+fn the_real_resolve_script_preserves_newline_and_carriage_return_roots() {
+    let e = Estate::new("remote-resolve-control-chars");
+    let newline = e.dir.join(
+        "line
+break",
+    );
+    let carriage = e.dir.join(
+        "carriage
+return",
+    );
+    std::fs::create_dir_all(&newline).unwrap();
+    std::fs::create_dir_all(&carriage).unwrap();
+    let c = probe(&LocalExec).unwrap();
+    assert_eq!(
+        resolve_root(&LocalExec, &c, newline.to_str().unwrap())
+            .unwrap()
+            .root,
+        newline.to_str().unwrap()
+    );
+    assert_eq!(
+        resolve_root(&LocalExec, &c, carriage.to_str().unwrap())
+            .unwrap()
+            .root,
+        carriage.to_str().unwrap()
+    );
+}
+
+#[test]
+fn a_btrfs_subvolume_stat_boundary_is_not_a_fake_mount_namespace() {
+    // GNU `stat -c %m` stops at the st_dev boundary of an unmounted btrfs
+    // subvolume, but mountinfo truthfully says the file is still on `/`.
+    // Shell resolution must use mountinfo's visible mount topology, exactly
+    // as the agent's statx lookup does, or the two tiers write two locations.
+    let scan = "/storage/remote";
+    let h = FakeHost::linux()
+        .with_mount(Some("/"))
+        .with_gnu_stat_mount_for_test(scan)
+        .with_dev_under_for_test(scan, 9021);
+    h.put(&format!("{scan}/f.bin"), b"f", T0);
+    h.put("/storage/outside.bin", b"f", T0);
+    let c = caps(&h);
+    let rr = resolve_root(&h, &c, scan).unwrap();
+    assert_eq!(rr.mount.as_deref(), Some("/"));
+    assert_eq!(rr.mount_root.as_deref(), Some("%2F"));
+
+    let listing = enum_remote(&h, &c, scan).unwrap();
+    assert_eq!(listing.files.len(), 1);
+    assert_eq!(
+        listing.files[0].dev, 9021,
+        "the subvolume st_dev is indexed"
+    );
+    let outside = enum_remote(&h, &c, "/storage").unwrap();
+    let root_dev = FakeHost::linux();
+    let _ = root_dev; // only the fixture itself knows its hashed base device
+    let devs: std::collections::BTreeSet<_> = outside.files.iter().map(|f| f.dev).collect();
+    assert!(
+        devs.len() > 1,
+        "subvolume and parent devices differ: {devs:?}"
     );
 }
 
@@ -1870,6 +1991,42 @@ fn ensure_agent_locates_uploads_then_says_hello_in_that_order() {
 }
 
 #[test]
+fn an_agent_only_host_is_online_through_the_agent_tier() {
+    // Only the commands LOCATE/UPLOAD need exist: no find, stat or checksum
+    // tool. The shell tier can never resolve filesystem identity there, but
+    // the agent that scanned the location can.
+    let h = x86().with_tools(&[]);
+    h.put("/storage/a.bin", b"a", T0);
+    let b = test_bin();
+    let uuid = "ssh://dg-test/a1b2c3d4";
+    assert!(remote_location_online_agent(
+        &h,
+        "ssh://dg-test",
+        "/storage",
+        uuid,
+        Some(&b)
+    ));
+    assert!(kinds(&h).contains(&"agent".to_string()));
+    assert!(!kinds(&h).contains(&"find".to_string()));
+    assert!(!remote_location_online_agent(
+        &h,
+        "ssh://dg-test",
+        "/storage",
+        "ssh://dg-test/deadbeef",
+        Some(&b)
+    ));
+    // adb is deliberately shell-only; without shell tools it stays offline
+    // rather than secretly changing transport rules.
+    assert!(!remote_location_online_agent(
+        &h,
+        "adb://serial",
+        "/storage",
+        "adb://serial/a1b2c3d4",
+        Some(&b)
+    ));
+}
+
+#[test]
 fn a_second_run_reuses_the_uploaded_agent() {
     let h = x86();
     let b = test_bin();
@@ -2845,7 +3002,7 @@ impl RemoteExec for Chunked {
 
 #[test]
 fn a_streamed_find_listing_ticks_progress_as_records_arrive() {
-    let rec = |p: &str, s: u64| format!("{s}\t1700000000\t9\t/r/{p}\0").into_bytes();
+    let rec = |p: &str, s: u64| format!("{s}\t1700000000\t9\t31\t/r/{p}\0").into_bytes();
     let progress = Progress::default();
     let x = Chunked {
         chunks: vec![rec("a.bin", 5), rec("b.bin", 7)],
@@ -2856,6 +3013,7 @@ fn a_streamed_find_listing_ticks_progress_as_records_arrive() {
         os: "Linux".into(),
         tools: vec![],
         find_printf: true,
+        find_dev: true,
         stat: StatFlavor::Gnu,
         hash: HashAlgo::Md5,
     };

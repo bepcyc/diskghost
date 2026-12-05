@@ -458,6 +458,8 @@ pub(crate) struct FakeHost {
     pub(crate) os: String,
     pub(crate) tools: Vec<&'static str>,
     pub(crate) printf: bool,
+    /// Whether fake `find -printf` supports `%D`.
+    pub(crate) printf_dev: bool,
     /// `gnu`, `bsd` or `none`.
     pub(crate) stat: &'static str,
     pub(crate) home: String,
@@ -466,6 +468,13 @@ pub(crate) struct FakeHost {
     /// Mountpoint of the filesystem holding every folder; `None`: neither
     /// `stat -c %m` nor `df -P` tells it.
     pub(crate) mount: Option<String>,
+    /// Test-only override of what GNU `stat -c %m` prints. On an unmounted
+    /// btrfs subvolume GNU stat reports the st_dev boundary, not the real
+    /// mount; mountinfo still carries the real mount in `mount`.
+    pub(crate) gnu_stat_mount: Option<String>,
+    /// Longest-prefix st_dev overrides, for a btrfs subvolume boundary that
+    /// changes device numbers without a mountinfo entry.
+    pub(crate) dev_overrides: BTreeMap<String, u64>,
     /// Nested mountpoints: mountpoint → (fsid, fstype, exposed root). They let a test
     /// model the boundary `find -xdev` obeys without touching a real mount.
     pub(crate) nested_mounts: Mutex<BTreeMap<String, (String, String, String)>>,
@@ -505,11 +514,14 @@ impl FakeHost {
             os: "Linux".into(),
             tools: vec!["b3sum", "md5sum", "sha1sum", "find", "stat"],
             printf: true,
+            printf_dev: true,
             stat: "gnu",
             home: "/home/u".into(),
             fsid: Some("a1b2c3d4".into()),
             fstype: Some("ext2/ext3".into()),
             mount: Some("/".into()),
+            gnu_stat_mount: None,
+            dev_overrides: BTreeMap::new(),
             nested_mounts: Mutex::new(BTreeMap::new()),
             mountinfo: AtomicBool::new(true),
             mountinfo_root_bytes: Mutex::new(None),
@@ -544,6 +556,20 @@ impl FakeHost {
     /// The mountpoint the host reports (`None`: it tells none).
     pub(crate) fn with_mount(mut self, mount: Option<&str>) -> FakeHost {
         self.mount = mount.map(str::to_string);
+        self
+    }
+
+    /// Model GNU `stat -c %m` reporting a btrfs st_dev boundary instead of
+    /// the real mountpoint.
+    pub(crate) fn with_gnu_stat_mount_for_test(mut self, mount: &str) -> FakeHost {
+        self.gnu_stat_mount = Some(mount.to_string());
+        self
+    }
+
+    /// Model a device-number boundary under `path` without a mountpoint
+    /// (a btrfs subvolume). The longest matching prefix wins.
+    pub(crate) fn with_dev_under_for_test(mut self, path: &str, dev: u64) -> FakeHost {
+        self.dev_overrides.insert(path.to_string(), dev);
         self
     }
 
@@ -739,6 +765,31 @@ impl FakeHost {
         (best.0, best.1, best.2, best.3)
     }
 
+    /// A stable st_dev-like number for the filesystem id. A bind of one
+    /// filesystem keeps the same device, as Linux does; different ids get
+    /// different numbers in this fixture.
+    fn dev_of(fsid: &Option<String>) -> u64 {
+        let id = fsid.as_deref().unwrap_or("unknown");
+        let mut h = 0xcbf29ce484222325u64;
+        for b in id.bytes() {
+            h ^= u64::from(b);
+            h = h.wrapping_mul(0x100000001b3);
+        }
+        (h & 0xffff) + 1
+    }
+
+    fn dev_at(&self, path: &str) -> u64 {
+        if let Some((_, dev)) = self
+            .dev_overrides
+            .iter()
+            .rev()
+            .find(|(root, _)| crate::remote::is_under(path, root))
+        {
+            return *dev;
+        }
+        Self::dev_of(&self.filesystem_at(path).0)
+    }
+
     fn under<'f>(
         files: &'f BTreeMap<String, FakeFile>,
         root: &'f str,
@@ -793,6 +844,14 @@ impl RemoteExec for FakeHost {
                     o += &format!("tool {t} {}\n", if has(t) { "yes" } else { "no" });
                 }
                 o += &format!("printf {}\n", if self.printf { "yes" } else { "no" });
+                o += &format!(
+                    "printf_dev {}\n",
+                    if self.printf && self.printf_dev {
+                        "yes"
+                    } else {
+                        "no"
+                    }
+                );
                 o += &format!("stat {}\n", self.stat);
                 ok(o.into_bytes())
             }
@@ -811,12 +870,21 @@ impl RemoteExec for FakeHost {
                     _ => String::new(),
                 };
                 // GNU `stat -c %m`; otherwise the last line of `df -P`.
-                let mount = match (*flavor, &mountpoint) {
+                let reported_mountpoint = self.gnu_stat_mount.as_ref().or(mountpoint.as_ref());
+                let mount = match (*flavor, &reported_mountpoint) {
                     ("gnu", Some(m)) => format!("mount {m}"),
                     (_, Some(m)) => format!("df /dev/fake0 1000 500 500 50% {m}"),
                     (_, None) => "df ".to_string(),
                 };
-                let mut answer = format!("{root}\n{fs}\n{mount}\nmountinfo\n").into_bytes();
+                let mut answer = Vec::new();
+                answer.extend(root.as_bytes());
+                answer.push(0);
+                answer.extend(fs.as_bytes());
+                answer.push(0);
+                answer.extend(mount.as_bytes());
+                answer.push(0);
+                answer.extend(b"mountinfo");
+                answer.push(0);
                 if self.mountinfo.load(Ordering::SeqCst) {
                     if let (Some(point), Some(exposed)) = (&mountpoint, &mount_root) {
                         fn esc(s: &str) -> String {
@@ -837,7 +905,7 @@ impl RemoteExec for FakeHost {
                 if !self.printf {
                     return fail(1, "find: -printf: unknown primary or operator");
                 }
-                assert_eq!(*fmt, PRINTF_FORMAT);
+                assert!(*fmt == PRINTF_FORMAT || *fmt == crate::remote::PRINTF_DEV_FORMAT);
                 let files = self.files.lock().unwrap();
                 let mut o = Vec::new();
                 let root_fs = self.filesystem_at(root).1;
@@ -845,9 +913,17 @@ impl RemoteExec for FakeHost {
                     .filter(|(p, _)| self.filesystem_at(p).1 == root_fs)
                 {
                     let (s, ns) = (f.mtime_ns / 1_000_000_000, f.mtime_ns % 1_000_000_000);
-                    o.extend(
-                        format!("{}\t{s}.{ns:09}0\t{}\t{p}", f.content.len(), f.ino).as_bytes(),
-                    );
+                    let dev = self.dev_at(p);
+                    if self.printf_dev {
+                        o.extend(
+                            format!("{}\t{s}.{ns:09}0\t{}\t{dev}\t{p}", f.content.len(), f.ino)
+                                .as_bytes(),
+                        );
+                    } else {
+                        o.extend(
+                            format!("{}\t{s}.{ns:09}0\t{}\t{p}", f.content.len(), f.ino).as_bytes(),
+                        );
+                    }
                     o.push(0);
                 }
                 Ok(ExecOut {
@@ -879,9 +955,10 @@ impl RemoteExec for FakeHost {
                     if let (Some(f), true) = (files.get(*p), *flavor == self.stat) {
                         o.extend(
                             format!(
-                                "{} {} {}",
+                                "{} {} {} {}",
                                 f.content.len(),
                                 f.mtime_ns / 1_000_000_000,
+                                self.dev_at(p),
                                 f.ino
                             )
                             .as_bytes(),
@@ -961,6 +1038,31 @@ impl RemoteExec for FakeHost {
                     let v: serde_json::Value = serde_json::from_str(line).unwrap_or_default();
                     if v["op"] == "hello" {
                         o += &hello;
+                    } else if v["op"] == "stat_fs" {
+                        let root = self.resolve(v["root"].as_str().unwrap_or("/"));
+                        if !self.dirs.lock().unwrap().contains(&root) {
+                            o += r#"{"error":{"code":"not_found","msg":"no such root"}}"#;
+                        } else {
+                            let (fsid, mountpoint, fstype, exposed) = self.filesystem_at(&root);
+                            let cow = fstype.as_deref().is_some_and(|t| {
+                                matches!(
+                                    t,
+                                    "btrfs" | "zfs" | "xfs" | "bcachefs" | "overlayfs" | "overlay"
+                                )
+                            });
+                            let mount_root = exposed
+                                .as_deref()
+                                .map(|r| crate::mountinfo::encode_path_bytes(r.as_bytes()));
+                            o += &serde_json::json!({"fs": {
+                                "root": root,
+                                "id": fsid,
+                                "mount": mountpoint,
+                                "mount_root": mount_root,
+                                "cow": cow,
+                                "rotational": false,
+                            }})
+                            .to_string();
+                        }
                     } else {
                         o += r#"{"error":{"code":"unknown_op","msg":"fake agent"}}"#;
                     }

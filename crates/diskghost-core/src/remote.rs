@@ -663,6 +663,8 @@ pub struct Capabilities {
     pub tools: Vec<String>,
     /// `find` takes `-printf` (GNU find).
     pub find_printf: bool,
+    /// `find -printf` can report the decimal st_dev as `%D`.
+    pub find_dev: bool,
     pub stat: StatFlavor,
     /// The first of b3sum → md5sum → sha1sum present.
     pub hash: HashAlgo,
@@ -677,37 +679,56 @@ echo "arch $(uname -m 2>/dev/null)"
 for t in b3sum md5sum sha1sum find stat; do
   if command -v "$t" >/dev/null 2>&1; then echo "tool $t yes"; else echo "tool $t no"; fi
 done
-if find / -maxdepth 0 -printf '' >/dev/null 2>&1; then echo "printf yes"; else echo "printf no"; fi
+if find / -maxdepth 0 -printf '' >/dev/null 2>&1; then
+  echo "printf yes"
+  d=$(find / -maxdepth 0 -printf '%D' 2>/dev/null)
+  case "$d" in ''|*[!0-9]*) echo "printf_dev no" ;; *) echo "printf_dev yes" ;; esac
+else
+  echo "printf no"
+  echo "printf_dev no"
+fi
 if stat -c %s / >/dev/null 2>&1; then echo "stat gnu"; elif stat -f %z / >/dev/null 2>&1; then echo "stat bsd"; else echo "stat none"; fi
 "#;
 
-/// `$1` = root as given, `$2` = stat flavor. Prints the canonical root,
-/// then `<fs id> <fs type>` (GNU), `<device>` (BSD) or an empty line, then
-/// `mount <mountpoint>` (GNU `stat -c %m`) or `df <last line of df -P .>`,
-/// then a `mountinfo` sentinel and the host mount table when Linux has one.
+/// `$1` = root as given, `$2` = stat flavor. Prints four NUL-terminated
+/// fields: the canonical root, `<fs id> <fs type>` (GNU), `<device>` (BSD)
+/// or empty, `mount <mountpoint>` or `df <last line of df -P .>`, and the
+/// `mountinfo` sentinel; raw mount table bytes follow the fourth NUL.
+/// Command substitution alone cannot represent a trailing newline, so each
+/// captured command gets an `x` sentinel before capture; exactly the command's
+/// own final newline is then removed. NUL framing makes CR, newline, tab and
+/// spaces in a POSIX path data instead of record syntax.
 pub const RESOLVE_SCRIPT: &str = r#"cd -- "$1" || exit 3
-pwd -P
+p=$(pwd -P; printf x) || exit 3
+p=${p%x}
+p=${p%?}
+printf '%s\0' "$p"
 case "$2" in
-  gnu) stat -f -c '%i %T' . 2>/dev/null || echo ;;
-  bsd) stat -f '%d' . 2>/dev/null || echo ;;
-  *) echo ;;
+  gnu) fs=$(stat -f -c '%i %T' . 2>/dev/null) || fs= ;;
+  bsd) fs=$(stat -f '%d' . 2>/dev/null) || fs= ;;
+  *) fs= ;;
 esac
+printf '%s\0' "$fs"
 mp=
-if [ "$2" = gnu ]; then mp=$(stat -c %m . 2>/dev/null) || mp=; fi
+if [ "$2" = gnu ]; then
+  mp=$(stat -c %m . 2>/dev/null; printf x)
+  mp=${mp%x}
+  mp=${mp%?}
+fi
 case "$mp" in
-  /*) echo "mount $mp" ;;
-  *) echo "df $(df -P . 2>/dev/null | tail -n 1)" ;;
+  /*) printf 'mount %s\0' "$mp" ;;
+  *) printf 'df %s\0' "$(df -P . 2>/dev/null | tail -n 1)" ;;
 esac
-printf 'mountinfo\n'
+printf 'mountinfo\0'
 cat /proc/self/mountinfo 2>/dev/null || true
 "#;
 
-/// `$1` = stat flavor, then paths: one NUL-terminated `size mtime_s ino`
+/// `$1` = stat flavor, then paths: one NUL-terminated `size mtime_s dev ino`
 /// record per path, empty when it cannot be stat'ed.
 pub const STAT_SCRIPT: &str = r#"fl=$1; shift
 for f do
-  if [ "$fl" = gnu ]; then s=$(stat -c '%s %Y %i' -- "$f" 2>/dev/null) || s=
-  else s=$(stat -f '%z %m %i' -- "$f" 2>/dev/null) || s=; fi
+  if [ "$fl" = gnu ]; then s=$(stat -c '%s %Y %d %i' -- "$f" 2>/dev/null) || s=
+  else s=$(stat -f '%z %m %d %i' -- "$f" 2>/dev/null) || s=; fi
   printf '%s\0' "$s"
 done
 "#;
@@ -722,7 +743,12 @@ done
 "#;
 
 /// The `find -printf` format: size, mtime (seconds.fraction), inode, path.
+/// Hosts without `%D` (notably toybox) use this legacy form; their device
+/// is filled by the stat fallback below.
 pub const PRINTF_FORMAT: &str = "%s\\t%T@\\t%i\\t%p\\0";
+
+/// [`PRINTF_FORMAT`] plus the decimal device number before the path.
+pub const PRINTF_DEV_FORMAT: &str = "%s\\t%T@\\t%i\\t%D\\t%p\\0";
 
 /// Paths per stat or hash call at most.
 pub const BATCH: usize = 200;
@@ -844,37 +870,34 @@ fn resolve_root_flavor(x: &dyn RemoteExec, path: &str, flavor: &str) -> io::Resu
         ));
     }
     let out = run(x, &["sh", "-c", RESOLVE_SCRIPT, "sh", path, flavor])?;
-    // Root/fs/mount lines must be exact UTF-8. mountinfo may contain raw
-    // non-UTF-8 bytes in unrelated names; those lines are data for a lookup,
-    // not the target path, so decode them lossily rather than rejecting a
-    // valid target.
-    let marker = b"\nmountinfo\n";
-    let marker_at = out.stdout.windows(marker.len()).position(|w| w == marker);
-    let head_len = marker_at.unwrap_or(out.stdout.len());
-    let text = std::str::from_utf8(&out.stdout[..head_len])
-        .map_err(|_| io::Error::new(io::ErrorKind::InvalidData, "remote path is not UTF-8"))?
-        .to_string();
-    let mountinfo_bytes = marker_at.map(|i| &out.stdout[i + marker.len()..]);
-    // The answer is line-framed, so a canonical path with a newline in it
-    // would come back cut at that newline — a different folder. The script
-    // always prints exactly three lines before the sentinel and the third
-    // always starts with `mount ` or `df `; anything else means the root
-    // spilled over lines.
-    let all: Vec<&str> = text.lines().collect();
-    if out.code == 0
-        && (marker_at.is_none()
-            || all.len() != 3
-            || !all
-                .get(2)
-                .is_some_and(|l| l.starts_with("mount ") || l.starts_with("df ")))
-    {
+    // Root/fs/mount fields are NUL-terminated exact UTF-8. mountinfo may
+    // contain raw non-UTF-8 bytes in unrelated names; those bytes are data
+    // for a lookup, not the target path. POSIX filenames cannot contain NUL,
+    // so neither newline nor CR can be mistaken for framing here.
+    let mut ends = Vec::new();
+    for (i, &b) in out.stdout.iter().enumerate() {
+        if b == 0 {
+            ends.push(i);
+            if ends.len() == 4 {
+                break;
+            }
+        }
+    }
+    if out.code == 0 && ends.len() != 4 {
         return Err(io::Error::new(
             io::ErrorKind::InvalidData,
-            format!("remote folder {path:?}: its canonical path contains a newline"),
+            format!("remote folder {path:?}: malformed resolve answer"),
         ));
     }
-    let mut lines = all.into_iter();
-    let root = lines.next().unwrap_or("").to_string();
+    let field = |n: usize| -> io::Result<&str> {
+        if ends.len() != 4 {
+            return Ok("");
+        }
+        let start = if n == 0 { 0 } else { ends[n - 1] + 1 };
+        std::str::from_utf8(&out.stdout[start..ends[n]])
+            .map_err(|_| io::Error::new(io::ErrorKind::InvalidData, "remote path is not UTF-8"))
+    };
+    let root = field(0)?.to_string();
     if out.code != 0 || !root.starts_with('/') {
         return Err(io::Error::new(
             io::ErrorKind::NotFound,
@@ -884,7 +907,7 @@ fn resolve_root_flavor(x: &dyn RemoteExec, path: &str, flavor: &str) -> io::Resu
             ),
         ));
     }
-    let fs: Vec<&str> = lines.next().unwrap_or("").splitn(2, ' ').collect();
+    let fs: Vec<&str> = field(1)?.splitn(2, ' ').collect();
     let id = fs.first().copied().filter(|id| {
         !id.is_empty() && id.bytes().all(|b| b.is_ascii_hexdigit()) && id.bytes().any(|b| b != b'0')
     });
@@ -898,21 +921,47 @@ fn resolve_root_flavor(x: &dyn RemoteExec, path: &str, flavor: &str) -> io::Resu
         "bsd" => (id.map(|d| format!("dev{d}")), None),
         _ => (None, None),
     };
-    let mount = lines
-        .next()
-        .and_then(|l| match l.split_once(' ') {
-            Some(("mount", m)) => Some(m.to_string()),
-            // `df -P`: the mountpoint is the last field (a mountpoint with
-            // a space fails the prefix check below).
-            Some(("df", d)) => d.split_whitespace().last().map(str::to_string),
-            _ => None,
-        })
-        .filter(|m| is_under(&root, m));
-    let mount_root = mountinfo_bytes.and_then(|info| {
-        mount
-            .as_deref()
-            .and_then(|m| crate::mountinfo::root_at(info, m))
-    });
+    let reported_mount = match field(2)?.split_once(' ') {
+        Some(("mount", m)) => Some(m.to_string()),
+        // `df -P`: the mountpoint is the last field (a mountpoint with
+        // a space fails the prefix check below).
+        Some(("df", d)) => d.split_whitespace().last().map(str::to_string),
+        _ => None,
+    }
+    .filter(|m| is_under(&root, m));
+    let mountinfo_bytes = (ends.len() == 4).then_some(&out.stdout[ends[3] + 1..]);
+    // When Linux mountinfo is available it is the same source of truth the
+    // agent uses through statx. GNU `stat -c %m` is only a fallback: on an
+    // unmounted btrfs subvolume it reports the st_dev boundary rather than
+    // the enclosing mount, and on a same-device bind it can stop above the
+    // bind. Resolving the visible mountinfo topology keeps shell-written and
+    // agent-written rows in one filesystem namespace.
+    let resolved = mountinfo_bytes
+        .filter(|info| !info.is_empty())
+        .and_then(|info| {
+            crate::mountinfo::visible_covering(info, root.as_bytes()).and_then(|entry| {
+                std::str::from_utf8(&entry.point)
+                    .ok()
+                    .filter(|m| is_under(&root, m))
+                    .map(|m| {
+                        (
+                            m.to_string(),
+                            crate::mountinfo::encode_path_bytes(&entry.root),
+                        )
+                    })
+            })
+        });
+    let (mount, mount_root) = match resolved {
+        Some((m, r)) => (Some(m), Some(r)),
+        None => {
+            let mount_root = mountinfo_bytes.and_then(|info| {
+                reported_mount
+                    .as_deref()
+                    .and_then(|m| crate::mountinfo::root_at(info, m))
+            });
+            (reported_mount, mount_root)
+        }
+    };
     Ok(RemoteRoot {
         root,
         fsid,
@@ -976,7 +1025,7 @@ pub(crate) fn filesystem_namespace(rr: &RemoteRoot) -> Option<(&str, Option<Stri
 }
 
 /// Whether `path` is `mount` or below it (whole path components).
-fn is_under(path: &str, mount: &str) -> bool {
+pub(crate) fn is_under(path: &str, mount: &str) -> bool {
     mount.starts_with('/')
         && (mount == "/" || path == mount || path.starts_with(&format!("{mount}/")))
 }
@@ -996,6 +1045,8 @@ pub struct RemoteFile {
     pub path: String,
     pub size: u64,
     pub mtime_ns: u64,
+    /// `st_dev`: with `ino`, the physical file inside one remote filesystem.
+    pub dev: u64,
     pub ino: u64,
 }
 
@@ -1016,32 +1067,46 @@ pub struct Listing {
 /// Parse `find -printf '%s\t%T@\t%i\t%p\0'` output of a scan of `root`.
 /// Returns the files and how many records were unusable.
 pub fn parse_printf(out: &[u8], root: &str) -> (Vec<RemoteFile>, u64) {
+    parse_printf_kind(out, root, false)
+}
+
+/// [`parse_printf`] for a stream known to include (`true`) or omit (`false`)
+/// the `%D` device field. The caller must say which: a tab is valid in a
+/// path, so the two record shapes cannot be inferred from the bytes.
+pub fn parse_printf_kind(out: &[u8], root: &str, with_dev: bool) -> (Vec<RemoteFile>, u64) {
     let mut files = Vec::new();
     let mut skipped = 0;
     for rec in out.split(|&b| b == 0).filter(|r| !r.is_empty()) {
-        let mut f = rec.splitn(4, |&b| b == b'\t');
-        let (Some(size), Some(mtime), Some(ino), Some(path)) =
-            (f.next(), f.next(), f.next(), f.next())
-        else {
-            skipped += 1;
-            continue;
+        let nfields = if with_dev { 5 } else { 4 };
+        let fields: Vec<&[u8]> = rec.splitn(nfields, |&b| b == b'\t').collect();
+        let (size, mtime, ino, dev, path) = match (with_dev, fields.as_slice()) {
+            (false, [size, mtime, ino, path]) => (*size, *mtime, *ino, &b"0"[..], *path),
+            (true, [size, mtime, ino, dev, path]) => (*size, *mtime, *ino, *dev, *path),
+            _ => {
+                skipped += 1;
+                continue;
+            }
         };
         let num = |b: &[u8]| std::str::from_utf8(b).ok()?.parse::<u64>().ok();
         let parsed = (
             num(size),
             std::str::from_utf8(mtime).ok().and_then(parse_mtime),
             num(ino),
+            num(dev),
             std::str::from_utf8(path)
                 .ok()
                 .and_then(|p| relative(p, root)),
         );
         match parsed {
-            (Some(size), Some(mtime_ns), Some(ino), Some(path)) => files.push(RemoteFile {
-                path,
-                size,
-                mtime_ns,
-                ino,
-            }),
+            (Some(size), Some(mtime_ns), Some(ino), Some(dev), Some(path)) => {
+                files.push(RemoteFile {
+                    path,
+                    size,
+                    mtime_ns,
+                    dev,
+                    ino,
+                })
+            }
             _ => skipped += 1,
         }
     }
@@ -1114,6 +1179,51 @@ impl PrintfProgress {
     }
 }
 
+/// Fill `dev` for a `find -printf` host whose format cannot report `%D`
+/// (toybox). The listing keeps its fractional printf mtimes; stat supplies
+/// only the device, positionally and never as a guess across a misaligned
+/// batch. A file that cannot be stat'ed keeps device 0, which is safe: zero
+/// never proves physical identity.
+fn fill_missing_dev(
+    x: &dyn RemoteExec,
+    caps: &Capabilities,
+    root: &str,
+    files: &mut [RemoteFile],
+) -> io::Result<()> {
+    let flavor = match caps.stat {
+        StatFlavor::Gnu => "gnu",
+        StatFlavor::Bsd => "bsd",
+        StatFlavor::None => return Ok(()),
+    };
+    let abs: Vec<String> = files.iter().map(|f| join_remote(root, &f.path)).collect();
+    if !abs.iter().all(|p| shell_safe(p)) {
+        return Ok(());
+    }
+    let refs: Vec<&str> = abs.iter().map(String::as_str).collect();
+    for range in batches(&refs) {
+        let mut argv = vec!["sh", "-c", STAT_SCRIPT, "sh", flavor];
+        argv.extend(&refs[range.clone()]);
+        let out = run(x, &argv)?;
+        let recs = records(&out.stdout);
+        if recs.len() != range.len() {
+            continue;
+        }
+        for (rec, f) in recs.iter().zip(&mut files[range]) {
+            let nums: Vec<u64> = std::str::from_utf8(rec)
+                .unwrap_or("")
+                .split_whitespace()
+                .filter_map(|w| w.parse().ok())
+                .collect();
+            if let [size, _secs, dev, ino] = nums.as_slice() {
+                if *size == f.size && *ino == f.ino {
+                    f.dev = *dev;
+                }
+            }
+        }
+    }
+    Ok(())
+}
+
 /// List every regular file under `root` (canonical), staying on its
 /// filesystem.
 pub fn enum_remote(x: &dyn RemoteExec, caps: &Capabilities, root: &str) -> io::Result<Listing> {
@@ -1139,11 +1249,18 @@ pub fn enum_remote_live(
                 "-type",
                 "f",
                 "-printf",
-                PRINTF_FORMAT,
+                if caps.find_dev {
+                    PRINTF_DEV_FORMAT
+                } else {
+                    PRINTF_FORMAT
+                },
             ],
             &mut |chunk| seen.feed(chunk, progress),
         )?;
-        let (files, skipped) = parse_printf(&out.stdout, root);
+        let (mut files, skipped) = parse_printf_kind(&out.stdout, root, caps.find_dev);
+        if !caps.find_dev && caps.stat != StatFlavor::None {
+            fill_missing_dev(x, caps, root, &mut files)?;
+        }
         progress.set_counts(files.len() as u64, files.iter().map(|f| f.size).sum());
         return Ok(Listing {
             files,
@@ -1210,10 +1327,11 @@ pub fn enum_remote_live(
                 .filter_map(|w| w.parse().ok())
                 .collect();
             match f.as_slice() {
-                [size, secs, ino] => files.push(RemoteFile {
+                [size, secs, dev, ino] => files.push(RemoteFile {
                     path: rel.clone(),
                     size: *size,
                     mtime_ns: secs.saturating_mul(1_000_000_000),
+                    dev: *dev,
                     ino: *ino,
                 }),
                 _ => {
@@ -1330,6 +1448,22 @@ pub fn remote_online(x: &dyn RemoteExec, root: &str) -> bool {
 /// filesystem namespace*. A bare `test -d` is not enough for a bind mount:
 /// after a rebind the same path exists but exposes another subtree.
 pub fn remote_location_online(x: &dyn RemoteExec, host: &str, root: &str, uuid: &str) -> bool {
+    remote_location_online_agent(x, host, root, uuid, AgentBinary::current().as_ref())
+}
+
+/// [`remote_location_online`] with an explicit agent binary (tests).
+/// Availability uses the same identity source as scanning: first the shell
+/// tier when it can resolve the filesystem, then the agent tier when the
+/// shell toolset cannot. An agent-only host is therefore online exactly as
+/// it was when scanned; it is not demoted to offline for lacking `find` or
+/// a checksum tool it never needed.
+pub fn remote_location_online_agent(
+    x: &dyn RemoteExec,
+    host: &str,
+    root: &str,
+    uuid: &str,
+    bin: Option<&AgentBinary>,
+) -> bool {
     if !remote_online(x, root) {
         return false;
     }
@@ -1343,20 +1477,45 @@ pub fn remote_location_online(x: &dyn RemoteExec, host: &str, root: &str, uuid: 
     if expected.is_empty() || expected.contains('/') {
         return false;
     }
-    let Ok((_, Ok(caps))) = probe_host(x) else {
+    let identity = |rr: &RemoteRoot| {
+        filesystem_namespace(rr).map(|(id, namespace)| match namespace {
+            None => id.to_string(),
+            Some(ns) => format!("{id}@{ns}"),
+        })
+    };
+    let Ok((info, caps)) = probe_host(x) else {
         return false;
     };
-    let Ok(rr) = resolve_root(x, &caps, root) else {
+    if let Ok(caps) = caps {
+        if let Ok(rr) = resolve_root(x, &caps, root) {
+            // A successful shell resolution is authoritative. If it names a
+            // different filesystem namespace, the location is not the same
+            // place anymore; trying another tier could only hide that fact.
+            return identity(&rr).is_some_and(|actual| actual == expected);
+        }
+    }
+    // The shell tier could not even resolve identity (typically an
+    // agent-only host with no find/stat/checksum tools). adb is deliberately
+    // shell-only; ssh may prove availability with the same agent that made
+    // the rows.
+    if host.starts_with("adb://") {
+        return false;
+    }
+    let Some(bin) = bin else { return false };
+    let Ok(agent_path) = ensure_agent_why(x, &info, bin) else {
         return false;
     };
-    let Some((id, namespace)) = filesystem_namespace(&rr) else {
+    let Some(agent_path) = agent_path.to_str() else {
         return false;
     };
-    let actual = match namespace {
-        None => id.to_string(),
-        Some(ns) => format!("{id}@{ns}"),
+    let agent = AgentExec {
+        exec: x,
+        agent: agent_path.to_string(),
     };
-    actual == expected
+    let Ok(fs) = agent.stat_fs(root) else {
+        return false;
+    };
+    identity(&fs.root).is_some_and(|actual| actual == expected)
 }
 
 /// [`remote_location_online`] over the real transport, for a `host` column
@@ -1401,6 +1560,7 @@ pub fn probe_host(x: &dyn RemoteExec) -> io::Result<(HostInfo, io::Result<Capabi
     let mut told_os = false;
     let mut tools = Vec::new();
     let mut find_printf = false;
+    let mut find_dev = false;
     let mut stat = StatFlavor::None;
     for line in text.lines() {
         let w: Vec<&str> = line.split_whitespace().collect();
@@ -1412,6 +1572,7 @@ pub fn probe_host(x: &dyn RemoteExec) -> io::Result<(HostInfo, io::Result<Capabi
             ["arch", rest @ ..] => info.arch = rest.join(" "),
             ["tool", t, "yes"] if PROBED_TOOLS.contains(t) => tools.push(t.to_string()),
             ["printf", v] => find_printf = *v == "yes",
+            ["printf_dev", v] => find_dev = *v == "yes",
             ["stat", "gnu"] => stat = StatFlavor::Gnu,
             ["stat", "bsd"] => stat = StatFlavor::Bsd,
             _ => {}
@@ -1462,6 +1623,7 @@ pub fn probe_host(x: &dyn RemoteExec) -> io::Result<(HostInfo, io::Result<Capabi
             os,
             tools,
             find_printf,
+            find_dev,
             stat,
             hash,
         }),
@@ -1894,6 +2056,7 @@ impl AgentExec<'_> {
                     path: p.to_string(),
                     size,
                     mtime_ns,
+                    dev: f["d"].as_u64().unwrap_or(0),
                     ino,
                 });
             } else if let Some(skip) = fr.get("skip") {
