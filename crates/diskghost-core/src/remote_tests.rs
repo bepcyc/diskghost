@@ -2057,10 +2057,12 @@ fn adb_scan_reports_progress_between_shell_hash_batches() {
     assert_eq!(remote_rows(&e, &scan.uuid), expected);
 
     let rescan = e.add_remote(url, &host).unwrap();
-    assert_eq!(rescan.unchanged, count as u64);
+    assert_eq!((rescan.changed, rescan.unchanged), (count as u64, 0));
+    assert_eq!(rescan.hashed, Some(count as u64));
     assert_eq!(
         host.count(|argv| argv.get(2).is_some_and(|s| s == HASH_SCRIPT)),
-        3
+        6,
+        "coarse shell stat cannot prove the rows unchanged, so every collision batch is hashed again"
     );
 }
 
@@ -4715,6 +4717,90 @@ fn whole_second_fallback_scan_evidence_does_not_keep_an_unknown_rows_digest() {
     assert!(
         report.groups.is_empty(),
         "the stale original bytes must not form a phantom duplicate: {report:#?}"
+    );
+}
+
+#[test]
+fn whole_second_fallback_scan_evidence_never_keeps_a_current_rows_digest() {
+    let scan = "/storage/remote";
+    let target = format!("{scan}/indexed");
+    let file = format!("{target}/shared.bin");
+    let mut h = FakeHost::linux();
+    h.printf = false;
+    let second = T0 / 1_000_000_000 * 1_000_000_000;
+    let ino = h.put(&file, b"aaaa", second + 100_000_000);
+
+    let e = Estate::new("remote-whole-second-current-row");
+    write(&e.loc("lv").join("shared.bin"), b"aaaa");
+    e.add("lv");
+    let url = format!("ssh://dg-test/{target}");
+    let first = crate::index::remote_scan_with(
+        &e.idx,
+        &url,
+        &h,
+        AgentMode::Never,
+        None,
+        &Progress::default(),
+    )
+    .unwrap();
+    assert_eq!((first.new, first.changed, first.unchanged), (1, 0, 0));
+    let first_digest: Option<Vec<u8>> = e
+        .idx
+        .conn
+        .query_row(
+            "SELECT full FROM files WHERE path = ?1",
+            ["storage/remote/indexed/shared.bin"],
+            |r| r.get(0),
+        )
+        .unwrap();
+    assert_eq!(
+        first_digest,
+        Some(FakeHost::digest("b3sum", b"aaaa")),
+        "the regression is vacuous unless the first scan really stored the old digest"
+    );
+
+    // The first coarse scan legitimately promotes the row to current
+    // coordinates, but its stored mtime is only the whole second. Rewriting
+    // the same inode to different bytes inside that second must still be a
+    // change: coarse equality cannot prove that any row is unchanged.
+    h.put_ino(&file, b"bbbb", second + 200_000_000, ino);
+    let second_scan = crate::index::remote_scan_with(
+        &e.idx,
+        &url,
+        &h,
+        AgentMode::Never,
+        None,
+        &Progress::default(),
+    )
+    .unwrap();
+    assert_eq!(
+        (second_scan.new, second_scan.changed, second_scan.unchanged),
+        (0, 1, 0)
+    );
+    assert_eq!(second_scan.hashed, Some(1));
+
+    let row: (i64, Option<Vec<u8>>) = e
+        .idx
+        .conn
+        .query_row(
+            "SELECT coordinate_version, full FROM files WHERE path = ?1",
+            ["storage/remote/indexed/shared.bin"],
+            |r| Ok((r.get(0)?, r.get(1)?)),
+        )
+        .unwrap();
+    assert_eq!(row.0, 1);
+    assert_eq!(
+        row.1,
+        Some(FakeHost::digest("b3sum", b"bbbb")),
+        "coarse metadata equality must cause a fresh hash, never digest preservation"
+    );
+    let report = e.report(&crate::index_report::IndexReportOptions {
+        min_size: 1,
+        ..Default::default()
+    });
+    assert!(
+        report.groups.is_empty(),
+        "the stale first-scan bytes must not form a phantom duplicate: {report:#?}"
     );
 }
 

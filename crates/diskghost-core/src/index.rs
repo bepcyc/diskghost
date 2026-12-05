@@ -424,9 +424,10 @@ pub struct ScanSummary {
     /// Of those, not in the index before.
     pub new: u64,
     /// Of those, indexed with another size, time or inode (inode not
-    /// compared on exFAT/FAT locations): hashes reset.
+    /// compared on exFAT/FAT locations), or with metadata too coarse to
+    /// prove that the old digest still applies: hashes reset.
     pub changed: u64,
-    /// Of those, unchanged: not read, only marked seen.
+    /// Of those, proven unchanged: not read, only marked seen.
     pub unchanged: u64,
     /// Of those, unchanged by `stat` but racy at the last scan (time too
     /// close to it to trust): hashes reset and re-read like a changed file,
@@ -2082,7 +2083,7 @@ fn scan_opened_remote(
     {
         let mut get = tx
             .prepare_cached(
-                "SELECT size, mtime_ns, dev, ino, coordinate_version FROM files WHERE location_id = ?1 AND path = ?2",
+                "SELECT size, mtime_ns, dev, ino FROM files WHERE location_id = ?1 AND path = ?2",
             )
             .map_err(db_err)?;
         let mut insert = tx
@@ -2104,7 +2105,7 @@ fn scan_opened_remote(
         let mut reset = tx
             .prepare_cached(
                 "UPDATE files SET size = ?3, mtime_ns = ?4, dev = ?5, ino = ?6, sample = NULL, \
-                 full = NULL, algo = 'blake3', seen = ?7, coordinate_version = ?8 WHERE location_id = ?1 AND path = ?2",
+                 full = NULL, md5 = NULL, sha1 = NULL, algo = 'blake3', seen = ?7, coordinate_version = ?8 WHERE location_id = ?1 AND path = ?2",
             )
             .map_err(db_err)?;
         for f in &listing.files {
@@ -2118,9 +2119,9 @@ fn scan_opened_remote(
                 to_sql(f.ino),
             );
             sum.seen += 1;
-            let old: Option<(i64, i64, i64, i64, i64)> = get
+            let old: Option<(i64, i64, i64, i64)> = get
                 .query_row(params![loc, f.path], |r| {
-                    Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?))
+                    Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?))
                 })
                 .optional()
                 .map_err(db_err)?;
@@ -2140,9 +2141,8 @@ fn scan_opened_remote(
                         .map_err(db_err)?;
                     sum.new += 1;
                 }
-                Some((osize, omtime, odev, oino, oversion))
-                    if (osize, omtime, oino) == (size, mtime, ino)
-                        && (oversion != 0 || listing.mtimes_exact) =>
+                Some((osize, omtime, odev, oino))
+                    if (osize, omtime, oino) == (size, mtime, ino) && listing.mtimes_exact =>
                 {
                     if odev == dev {
                         touch
