@@ -254,21 +254,27 @@ fn gnu_find_printf_output_is_parsed_exactly() {
                 size: 12,
                 mtime_ns: 1_700_000_000_123_456_789,
                 dev: 0,
-                ino: 77
+                ino: 77,
+                subvol: 0,
+                subvol_uuid: None
             },
             RemoteFile {
                 path: "sub/tab\there".into(),
                 size: 0,
                 mtime_ns: 1_700_000_001_000_000_000,
                 dev: 0,
-                ino: 78
+                ino: 78,
+                subvol: 0,
+                subvol_uuid: None
             },
             RemoteFile {
                 path: "new\nline".into(),
                 size: 5,
                 mtime_ns: 1_700_000_002_500_000_000,
                 dev: 0,
-                ino: 79
+                ino: 79,
+                subvol: 0,
+                subvol_uuid: None
             },
         ]
     );
@@ -4955,6 +4961,418 @@ fn scanning_one_remote_hardlink_reconciles_aliases_across_subtree_namespaces() {
         report.unverifiable.len(),
         1,
         "the withdrawn hardlink evidence is reported as unverifiable, not as a duplicate: {report:#?}"
+    );
+}
+
+fn btrfs_two_namespace_fixture(same_subvol: bool) -> (FakeHost, u64) {
+    let mut h = FakeHost::linux()
+        .with_mount(Some("/"))
+        .with_subvol_for_test("/a", 101)
+        .with_subvol_for_test("/b", if same_subvol { 101 } else { 102 });
+    let fsid = h.fsid.clone().unwrap();
+    h.nested_mounts
+        .lock()
+        .unwrap()
+        .insert("/a".into(), (fsid.clone(), "btrfs".into(), "/nsA".into()));
+    h.nested_mounts
+        .lock()
+        .unwrap()
+        .insert("/b".into(), (fsid, "btrfs".into(), "/nsB".into()));
+    h.dev_overrides.insert("/a".into(), 42);
+    h.dev_overrides
+        .insert("/b".into(), if same_subvol { 42 } else { 41 });
+    let ino = 999;
+    let mtime = T0 + 100_000_000;
+    h.put_ino("/a/x.bin", b"aaaa", mtime, ino);
+    h.put_ino("/b/y.bin", b"aaaa", mtime, ino);
+    (h, ino)
+}
+
+fn scan_ab(e: &Estate, h: &FakeHost) {
+    for url in ["ssh://dg-test//a", "ssh://dg-test//b"] {
+        let scan = crate::index::remote_scan_with(
+            &e.idx,
+            url,
+            h,
+            AgentMode::Never,
+            None,
+            &Progress::default(),
+        )
+        .unwrap();
+        assert_eq!(scan.new, 1, "{url}: {scan:?}");
+    }
+}
+
+#[test]
+fn btrfs_subvolume_inode_collisions_never_merge_or_invalidate_independent_files() {
+    let (mut h, ino) = btrfs_two_namespace_fixture(false);
+    h.printf = false;
+    let e = Estate::new("remote-btrfs-dev-reuse-collision");
+    write(&e.loc("lv").join("copy.bin"), b"aaaa");
+    e.add("lv");
+    scan_ab(&e, &h);
+
+    let opts = crate::index_report::IndexReportOptions {
+        min_size: 1,
+        ..Default::default()
+    };
+    let before = e.report(&opts);
+    assert_eq!(before.groups.len(), 1, "{before:#?}");
+    assert_eq!(
+        before.groups[0].unique_copies, 3,
+        "distinct btrfs subvolume files are three physical copies even with equal inode numbers: {before:#?}"
+    );
+
+    // Anonymous st_dev reuse after the scans must not make the independent
+    // subvolume files one hardlinked inode.
+    h.dev_overrides.insert("/b".into(), 42);
+    let reused = e.report(&opts);
+    assert_eq!(reused.groups.len(), 1, "{reused:#?}");
+    assert_eq!(
+        reused.groups[0].unique_copies, 3,
+        "st_dev reuse hid an independent btrfs copy as a shared inode: {reused:#?}"
+    );
+
+    // Mutating only `/a` must not withdraw `/b`'s independently valid digest:
+    // they merely collide on the reused anonymous device number.
+    h.put_ino("/a/x.bin", b"bbbb", T0 + 200_000_000, ino);
+    let scan = crate::index::remote_scan_with(
+        &e.idx,
+        "ssh://dg-test//a",
+        &h,
+        AgentMode::Never,
+        None,
+        &Progress::default(),
+    )
+    .unwrap();
+    assert_eq!(scan.changed, 1, "{scan:?}");
+    let b_row: (Option<Vec<u8>>, bool, i64) = e
+        .idx
+        .conn
+        .query_row(
+            "SELECT full, evidence_invalidated, subvol FROM files WHERE path = 'y.bin'",
+            [],
+            |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
+        )
+        .unwrap();
+    assert_eq!(
+        b_row,
+        (Some(FakeHost::digest("b3sum", b"aaaa")), false, 102),
+        "cross-subvolume invalidation destroyed valid evidence: {b_row:?}"
+    );
+    let after = e.report(&opts);
+    assert_eq!(after.groups.len(), 1, "{after:#?}");
+    assert_eq!(
+        after.groups[0].unique_copies, 2,
+        "the valid local + independent-B duplicate disappeared: {after:#?}"
+    );
+}
+
+#[test]
+fn unknown_remote_filesystem_type_never_proves_filesystem_wide_inodes() {
+    let mut h = FakeHost::linux();
+    h.fstype = None;
+    h.put("/remote/x.bin", b"aaaa", T0);
+    let e = Estate::new("remote-unknown-fstype-subvol");
+    crate::index::remote_scan_with(
+        &e.idx,
+        "ssh://dg-test//remote",
+        &h,
+        AgentMode::Never,
+        None,
+        &Progress::default(),
+    )
+    .unwrap();
+    let subvol: i64 = e
+        .idx
+        .conn
+        .query_row(
+            "SELECT subvol FROM files WHERE path = 'remote/x.bin'",
+            [],
+            |r| r.get(0),
+        )
+        .unwrap();
+    assert_eq!(subvol, 0);
+}
+
+#[test]
+fn a_parent_btrfs_scan_keeps_per_file_subvolume_identities() {
+    let mut h = FakeHost::linux()
+        .with_subvol_for_test("/tree/a", 101)
+        .with_subvol_for_test("/tree/b", 102);
+    h.fstype = Some("btrfs".into());
+    h.printf = false;
+    // `numdevs=1`: both independent subvolumes report the same st_dev, so
+    // the scan root's tree id cannot be imputed to every listed file.
+    h.dev_overrides.insert("/tree".into(), 42);
+    let ino = 999;
+    let mtime = T0 + 100_000_000;
+    h.put_ino("/tree/a/shared.bin", b"aaaa", mtime, ino);
+    h.put_ino("/tree/b/shared.bin", b"aaaa", mtime, ino);
+
+    let e = Estate::new("remote-btrfs-parent-scan-subvols");
+    write(&e.loc("lv").join("copy.bin"), b"aaaa");
+    e.add("lv");
+    let scan = crate::index::remote_scan_with(
+        &e.idx,
+        "ssh://dg-test//tree",
+        &h,
+        AgentMode::Never,
+        None,
+        &Progress::default(),
+    )
+    .unwrap();
+    assert_eq!(scan.new, 2, "{scan:?}");
+    let subvols: Vec<i64> = e
+        .idx
+        .conn
+        .prepare("SELECT subvol FROM files WHERE path LIKE 'tree/%/shared.bin' ORDER BY path")
+        .unwrap()
+        .query_map([], |r| r.get(0))
+        .unwrap()
+        .map(Result::unwrap)
+        .collect();
+    assert_eq!(subvols, [101, 102]);
+    let opts = crate::index_report::IndexReportOptions {
+        min_size: 1,
+        ..Default::default()
+    };
+    let before = e.report(&opts);
+    assert_eq!(before.groups.len(), 1, "{before:#?}");
+    assert_eq!(before.groups[0].unique_copies, 3, "{before:#?}");
+
+    h.put_ino("/tree/a/shared.bin", b"bbbb", T0 + 200_000_000, ino);
+    let targeted = crate::index::remote_scan_with(
+        &e.idx,
+        "ssh://dg-test//tree/a",
+        &h,
+        AgentMode::Never,
+        None,
+        &Progress::default(),
+    )
+    .unwrap();
+    assert_eq!(targeted.changed, 1, "{targeted:?}");
+    let b_row: (Option<Vec<u8>>, bool) = e
+        .idx
+        .conn
+        .query_row(
+            "SELECT full, evidence_invalidated FROM files WHERE path = 'tree/b/shared.bin'",
+            [],
+            |r| Ok((r.get(0)?, r.get(1)?)),
+        )
+        .unwrap();
+    assert_eq!(
+        b_row,
+        (Some(FakeHost::digest("b3sum", b"aaaa")), false),
+        "a parent-scan row lost its independent subvolume identity: {b_row:?}"
+    );
+    let after = e.report(&opts);
+    assert_eq!(after.groups.len(), 1, "{after:#?}");
+    assert_eq!(after.groups[0].unique_copies, 2, "{after:#?}");
+}
+
+#[test]
+fn unknown_inode_namespace_invalidation_never_rewrites_independent_coordinates() {
+    let (mut h, ino) = btrfs_two_namespace_fixture(false);
+    h.printf = false;
+    // bcachefs also has subvolume inode namespaces, but the shell probe is
+    // the btrfs ioctl. The scanner must therefore treat the namespace as
+    // unknown, never as filesystem-wide.
+    for v in h.nested_mounts.lock().unwrap().values_mut() {
+        v.1 = "bcachefs".into();
+    }
+    let e = Estate::new("remote-unknown-inode-namespace-invalidation");
+    scan_ab(&e, &h);
+    h.dev_overrides.insert("/b".into(), 42);
+    crate::index::remote_scan_with(
+        &e.idx,
+        "ssh://dg-test//b",
+        &h,
+        AgentMode::Never,
+        None,
+        &Progress::default(),
+    )
+    .unwrap();
+
+    let before: (i64, i64, i64, i64) = e
+        .idx
+        .conn
+        .query_row(
+            "SELECT mtime_ns, dev, ino, subvol FROM files WHERE path = 'y.bin'",
+            [],
+            |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?)),
+        )
+        .unwrap();
+
+    h.put_ino("/a/x.bin", b"bbbb", T0 + 200_000_000, ino);
+    let scan = crate::index::remote_scan_with(
+        &e.idx,
+        "ssh://dg-test//a",
+        &h,
+        AgentMode::Never,
+        None,
+        &Progress::default(),
+    )
+    .unwrap();
+    assert_eq!(scan.changed, 1, "{scan:?}");
+    let after: (Option<Vec<u8>>, bool, i64, i64, i64, i64) = e
+        .idx
+        .conn
+        .query_row(
+            "SELECT full, evidence_invalidated, mtime_ns, dev, ino, subvol FROM files WHERE path = 'y.bin'",
+            [],
+            |r| {
+                Ok((
+                    r.get(0)?,
+                    r.get(1)?,
+                    r.get(2)?,
+                    r.get(3)?,
+                    r.get(4)?,
+                    r.get(5)?,
+                ))
+            },
+        )
+        .unwrap();
+    assert_eq!(
+        after,
+        (None, true, before.0, before.1, before.2, before.3),
+        "unknown hardlink evidence rewrote an independent row's coordinates: {after:?}"
+    );
+}
+
+#[test]
+fn a_positive_btrfs_scan_invalidates_an_unknown_namespace_alias_without_rewriting_it() {
+    let (mut h, ino) = btrfs_two_namespace_fixture(true);
+    h.printf = false;
+    let e = Estate::new("remote-btrfs-positive-scan-unknown-alias");
+    scan_ab(&e, &h);
+    // A pre-v13 or otherwise unproven alias may be the same hardlink, but
+    // that is not positive evidence. Record its coordinates before the scan.
+    e.idx
+        .conn
+        .execute("UPDATE files SET subvol = 0 WHERE path = 'y.bin'", [])
+        .unwrap();
+    let before: (i64, i64, i64) = e
+        .idx
+        .conn
+        .query_row(
+            "SELECT mtime_ns, dev, ino FROM files WHERE path = 'y.bin'",
+            [],
+            |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
+        )
+        .unwrap();
+
+    h.put_ino("/a/x.bin", b"bbbb", T0 + 200_000_000, ino);
+    h.put_ino("/b/y.bin", b"bbbb", T0 + 200_000_000, ino);
+    let scan = crate::index::remote_scan_with(
+        &e.idx,
+        "ssh://dg-test//a",
+        &h,
+        AgentMode::Never,
+        None,
+        &Progress::default(),
+    )
+    .unwrap();
+    assert_eq!(scan.changed, 1, "{scan:?}");
+    let after: (Option<Vec<u8>>, bool, i64, i64, i64, i64) = e
+        .idx
+        .conn
+        .query_row(
+            "SELECT full, evidence_invalidated, mtime_ns, dev, ino, subvol FROM files WHERE path = 'y.bin'",
+            [],
+            |r| {
+                Ok((
+                    r.get(0)?,
+                    r.get(1)?,
+                    r.get(2)?,
+                    r.get(3)?,
+                    r.get(4)?,
+                    r.get(5)?,
+                ))
+            },
+        )
+        .unwrap();
+    assert_eq!(
+        after,
+        (None, true, before.0, before.1, before.2, 0),
+        "an ambiguous alias must be invalidated without being rewritten as proven hardlink metadata: {after:?}"
+    );
+}
+
+#[test]
+fn btrfs_hardlinks_in_one_subvolume_still_reconcile_across_namespaces() {
+    let (mut h, ino) = btrfs_two_namespace_fixture(true);
+    h.printf = false;
+    let e = Estate::new("remote-btrfs-hardlink-same-subvol");
+    scan_ab(&e, &h);
+
+    h.put_ino("/a/x.bin", b"bbbb", T0 + 200_000_000, ino);
+    h.put_ino("/b/y.bin", b"bbbb", T0 + 200_000_000, ino);
+    let scan = crate::index::remote_scan_with(
+        &e.idx,
+        "ssh://dg-test//a",
+        &h,
+        AgentMode::Never,
+        None,
+        &Progress::default(),
+    )
+    .unwrap();
+    assert_eq!(scan.changed, 1, "{scan:?}");
+    let b_row: (Option<Vec<u8>>, bool, i64) = e
+        .idx
+        .conn
+        .query_row(
+            "SELECT full, evidence_invalidated, subvol FROM files WHERE path = 'y.bin'",
+            [],
+            |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
+        )
+        .unwrap();
+    assert_eq!(
+        b_row,
+        (None, true, 101),
+        "same-subvolume hardlink evidence was not withdrawn: {b_row:?}"
+    );
+}
+
+#[test]
+fn btrfs_tree_identity_survives_anonymous_dev_renumbering() {
+    let (mut h, _ino) = btrfs_two_namespace_fixture(true);
+    let e = Estate::new("remote-btrfs-dev-renumber-same-tree");
+    scan_ab(&e, &h);
+
+    h.dev_overrides.insert("/a".into(), 100);
+    h.dev_overrides.insert("/b".into(), 100);
+    let scan = crate::index::remote_scan_with(
+        &e.idx,
+        "ssh://dg-test//a",
+        &h,
+        AgentMode::Never,
+        None,
+        &Progress::default(),
+    )
+    .unwrap();
+    assert_eq!((scan.unchanged, scan.changed), (1, 0), "{scan:?}");
+    let row: (i64, i64) = e
+        .idx
+        .conn
+        .query_row(
+            "SELECT dev, subvol FROM files WHERE path = 'y.bin'",
+            [],
+            |r| Ok((r.get(0)?, r.get(1)?)),
+        )
+        .unwrap();
+    assert_eq!(
+        row,
+        (100, 101),
+        "tree identity did not carry the anonymous device renumbering to the alias: {row:?}"
+    );
+    let report = e.report(&crate::index_report::IndexReportOptions {
+        min_size: 1,
+        ..Default::default()
+    });
+    assert!(
+        report.groups.is_empty(),
+        "btrfs st_dev renumbering split one hardlinked inode into copies: {report:#?}"
     );
 }
 

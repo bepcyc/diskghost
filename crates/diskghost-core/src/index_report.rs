@@ -582,6 +582,10 @@ pub(crate) struct Row {
     pub(crate) mtime_ns: u64,
     pub(crate) dev: u64,
     pub(crate) ino: u64,
+    /// Inode namespace evidence (`-1`: filesystem-wide, `0`: unknown,
+    /// positive: btrfs tree id).
+    pub(crate) subvol: i64,
+    pub(crate) subvol_uuid: Option<String>,
     pub(crate) sample: Option<[u8; 32]>,
     /// BLAKE3 of the whole file.
     pub(crate) full: Option<[u8; 32]>,
@@ -616,7 +620,7 @@ fn load_colliding(idx: &Index, min: u64, at: &HashMap<i64, usize>) -> io::Result
     let mut st = idx
         .conn
         .prepare(&format!(
-            "SELECT f.location_id, f.path, f.size, f.mtime_ns, f.dev, f.ino, f.sample, f.full, f.algo, f.racy, f.md5, f.sha1, f.evidence_invalidated \
+            "SELECT f.location_id, f.path, f.size, f.mtime_ns, f.dev, f.ino, f.subvol, f.subvol_uuid, f.sample, f.full, f.algo, f.racy, f.md5, f.sha1, f.evidence_invalidated \
                  FROM files f JOIN locations l ON l.id = f.location_id \
                  WHERE f.size >= ?1 AND {NOT_QUARANTINED} \
                    AND (f.coordinate_version <> 0 OR (l.host NOT LIKE 'ssh://%' AND l.host NOT LIKE 'adb://%')) \
@@ -637,20 +641,37 @@ fn load_colliding(idx: &Index, min: u64, at: &HashMap<i64, usize>) -> io::Result
                 r.get::<_, i64>(3)?,
                 r.get::<_, i64>(4)?,
                 r.get::<_, i64>(5)?,
-                r.get::<_, Option<Vec<u8>>>(6)?,
-                r.get::<_, Option<Vec<u8>>>(7)?,
-                r.get::<_, String>(8)?,
-                r.get::<_, bool>(9)?,
-                r.get::<_, Option<Vec<u8>>>(10)?,
-                r.get::<_, Option<Vec<u8>>>(11)?,
-                r.get::<_, bool>(12)?,
+                r.get::<_, i64>(6)?,
+                r.get::<_, Option<String>>(7)?,
+                r.get::<_, Option<Vec<u8>>>(8)?,
+                r.get::<_, Option<Vec<u8>>>(9)?,
+                r.get::<_, String>(10)?,
+                r.get::<_, bool>(11)?,
+                r.get::<_, Option<Vec<u8>>>(12)?,
+                r.get::<_, Option<Vec<u8>>>(13)?,
+                r.get::<_, bool>(14)?,
             ))
         })
         .map_err(db_err)?;
     let mut out = Vec::new();
     for row in rows {
-        let (loc, path, size, mtime, dev, ino, sample, full, algo, racy, md5, sha1, invalidated) =
-            row.map_err(db_err)?;
+        let (
+            loc,
+            path,
+            size,
+            mtime,
+            dev,
+            ino,
+            subvol,
+            subvol_uuid,
+            sample,
+            full,
+            algo,
+            racy,
+            md5,
+            sha1,
+            invalidated,
+        ) = row.map_err(db_err)?;
         let Some(&loc) = at.get(&loc) else { continue };
         let algo = HashAlgo::parse(&algo).unwrap_or(HashAlgo::Blake3);
         let (full, alt) = match (algo, full) {
@@ -671,6 +692,8 @@ fn load_colliding(idx: &Index, min: u64, at: &HashMap<i64, usize>) -> io::Result
             mtime_ns: mtime as u64,
             dev: dev as u64,
             ino: ino as u64,
+            subvol,
+            subvol_uuid,
             sample: hash32(sample),
             full,
             alt,
@@ -891,10 +914,11 @@ pub(crate) fn filesystem_of(uuid: &str) -> &str {
     // its mountpoint-suffixed conservative form, or `ssh://host:<folder>`
     // when the host told no usable fs id.
     if uuid.starts_with("ssh://") || uuid.starts_with("adb://") {
-        // A mount namespace suffix does not change inode identity: inode
-        // numbers are still filesystem-wide. Strip only the explicit
-        // suffix markers; an `@` may also be part of `user@host` or of a
-        // fallback folder name.
+        // A mount namespace suffix does not by itself prove another inode
+        // namespace. Strip only the explicit suffix markers here; physical()
+        // additionally requires the row's subvolume evidence before using
+        // this filesystem-wide key across namespaces. An `@` may also be
+        // part of `user@host` or of a fallback folder name.
         // In the fsid form the first slash ends the authority. A fallback
         // `host:<folder>` uuid has a colon immediately before that slash;
         // leave those whole even when the folder name contains a marker.
@@ -929,8 +953,10 @@ fn evidence_conflict(ph: &Phys) -> bool {
     ph.sample_conflict || ph.full_conflict || ph.alt_conflict || !ph.extra_conflicts.is_empty()
 }
 
+type PhysKey<'a> = (&'a str, u64, u64, i64, &'a str, &'a str, bool);
+
 fn physical(locs: &[Loc], rows: &[Row]) -> Vec<Phys> {
-    let mut at: HashMap<(&str, u64, u64, &str, bool), usize> = HashMap::new();
+    let mut at: HashMap<PhysKey<'_>, usize> = HashMap::new();
     let mut out: Vec<Phys> = Vec::new();
     for (i, r) in rows.iter().enumerate() {
         if r.excluded {
@@ -939,18 +965,52 @@ fn physical(locs: &[Loc], rows: &[Row]) -> Vec<Phys> {
         // No durable inode number (not unix, or a filesystem whose numbers
         // change per mount): every name is its own file. Legacy nonzero
         // values on such filesystems are noise, not physical identity.
-        let ino = if locs[r.loc].ino_stable { r.ino } else { 0 };
+        // Unknown remote inode-namespace evidence is not hardlink evidence
+        // at all: on btrfs the same inode number can name different files in
+        // different subvolumes, and anonymous st_dev values can be reused.
+        // Such rows therefore fall back to one physical file per path rather
+        // than hiding an independent copy behind a coordinate collision.
+        // `-1` is explicit filesystem-wide identity; a positive value is the
+        // btrfs tree id and forms part of the physical identity.
+        let unknown_remote_namespace =
+            locs[r.loc].remote && (r.subvol == 0 || (r.subvol > 0 && r.subvol_uuid.is_none()));
+        let ino = if locs[r.loc].ino_stable && !unknown_remote_namespace {
+            r.ino
+        } else {
+            0
+        };
         let key = if ino == 0 {
-            (locs[r.loc].uuid.as_str(), r.dev, 0, r.path.as_str(), false)
+            (
+                locs[r.loc].uuid.as_str(),
+                r.dev,
+                0,
+                0,
+                "",
+                r.path.as_str(),
+                false,
+            )
         } else {
             // Withdrawn evidence stays in its own evidence class. It may
             // describe the same inode, but it must neither contaminate nor
             // be resealed by a freshly hashed alias merely because stale
             // coordinates once matched it.
+            let namespace = if locs[r.loc].remote { r.subvol } else { -1 };
+            let namespace_uuid = if namespace > 0 {
+                r.subvol_uuid.as_deref().unwrap_or("")
+            } else {
+                ""
+            };
+            // In a proven btrfs tree, (filesystem, tree id, inode) is the
+            // durable identity; the anonymous st_dev is only a volatile
+            // userspace boundary and may be renumbered. Without that tree
+            // proof st_dev remains part of the conservative coordinate key.
+            let dev = if namespace > 0 { 0 } else { r.dev };
             (
                 filesystem_of(&locs[r.loc].uuid),
-                r.dev,
+                dev,
                 ino,
+                namespace,
+                namespace_uuid,
                 "",
                 r.evidence_invalidated,
             )
@@ -1903,8 +1963,8 @@ mod tests {
                 e.idx
                     .conn
                     .execute(
-                        "INSERT INTO files (location_id, path, size, mtime_ns, dev, ino, algo, full, seen, coordinate_version) \
-                         VALUES (?1, ?2, 4, 100, 31, 777, 'md5', ?3, ?4, 1)",
+                        "INSERT INTO files (location_id, path, size, mtime_ns, dev, ino, algo, full, seen, coordinate_version, subvol) \
+                         VALUES (?1, ?2, 4, 100, 31, 777, 'md5', ?3, ?4, 1, -1)",
                         rusqlite::params![loc, path, md5::compute(bytes).0.to_vec(), seen],
                     )
                     .unwrap();

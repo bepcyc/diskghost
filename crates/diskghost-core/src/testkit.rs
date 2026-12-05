@@ -13,7 +13,7 @@ use crate::index::{remote_scan_with, scan_with, Index, Probe, ScanSummary, Volum
 use crate::index_report::{report_with, IndexDupesReport, IndexReportOptions};
 use crate::remote::{
     ExecOut, RemoteExec, HASH_SCRIPT, LOCATE_SCRIPT, PRINTF_FORMAT, PROBE_SCRIPT, RESOLVE_SCRIPT,
-    STAT_SCRIPT, UPLOAD_SCRIPT,
+    STAT_SCRIPT, SUBVOL_SCRIPT, UPLOAD_SCRIPT,
 };
 use crate::{Options, Progress};
 
@@ -486,6 +486,9 @@ pub(crate) struct FakeHost {
     /// btrfs can give an unmounted subvolume its own f_fsid while mountinfo
     /// still names only the enclosing mount.
     pub(crate) fsid_overrides: BTreeMap<String, String>,
+    /// Longest-prefix btrfs subvolume/tree ids. `5` is the fixture default
+    /// for a btrfs path without an override.
+    pub(crate) subvol_overrides: BTreeMap<String, u64>,
     /// Nested mountpoints: mountpoint → (fsid, fstype, exposed root). They let a test
     /// model the boundary `find -xdev` obeys without touching a real mount.
     pub(crate) nested_mounts: Mutex<BTreeMap<String, (String, String, String)>>,
@@ -539,6 +542,7 @@ impl FakeHost {
             gnu_stat_mount: None,
             dev_overrides: BTreeMap::new(),
             fsid_overrides: BTreeMap::new(),
+            subvol_overrides: BTreeMap::new(),
             nested_mounts: Mutex::new(BTreeMap::new()),
             mountinfo: AtomicBool::new(true),
             mountinfo_root_bytes: Mutex::new(None),
@@ -621,6 +625,12 @@ impl FakeHost {
             mount.to_string(),
             (fsid, "tmpfs".into(), exposed_root.to_string()),
         );
+        self
+    }
+
+    /// Give paths below `prefix` a btrfs subvolume/tree id.
+    pub(crate) fn with_subvol_for_test(mut self, prefix: &str, treeid: u64) -> FakeHost {
+        self.subvol_overrides.insert(prefix.to_string(), treeid);
         self
     }
 
@@ -805,6 +815,22 @@ impl FakeHost {
         (best.0, best.1, best.2, best.3)
     }
 
+    /// The btrfs tree id holding `path`, `-1` outside a subvolume
+    /// filesystem. Real btrfs exposes this through an unprivileged ioctl;
+    /// the fixture makes it explicit so tests cannot accidentally treat two
+    /// subtree namespaces as one inode namespace.
+    fn subvol_at(&self, path: &str) -> i64 {
+        if self.filesystem_at(path).2.as_deref() != Some("btrfs") {
+            return -1;
+        }
+        self.subvol_overrides
+            .iter()
+            .rev()
+            .find(|(root, _)| crate::remote::is_under(path, root))
+            .map_or(5, |(_, id)| *id)
+            .min(i64::MAX as u64) as i64
+    }
+
     /// A stable st_dev-like number for the filesystem id. A bind of one
     /// filesystem keeps the same device, as Linux does; different ids get
     /// different numbers in this fixture.
@@ -896,6 +922,20 @@ impl RemoteExec for FakeHost {
                 o += &format!("stat {}\n", self.stat);
                 ok(o.into_bytes())
             }
+            ["sh", "-c", s, "sh", paths @ ..] if *s == SUBVOL_SCRIPT => {
+                let mut out = Vec::new();
+                for path in paths {
+                    let root = self.resolve(path);
+                    let v = self.subvol_at(&root);
+                    if v > 0 {
+                        out.extend(format!("{v}:{v:032x}").as_bytes());
+                    } else {
+                        out.extend(v.to_string().as_bytes());
+                    }
+                    out.push(0);
+                }
+                ok(out)
+            }
             ["sh", "-c", s, "sh", path, flavor] if *s == RESOLVE_SCRIPT => {
                 let root = self.resolve(path);
                 if !self.dirs.lock().unwrap().contains(&root) {
@@ -903,10 +943,10 @@ impl RemoteExec for FakeHost {
                 }
                 let (fsid, mountpoint, fstype, mount_root) = self.filesystem_at(&root);
                 let fs = match (*flavor, &fsid) {
-                    ("gnu", Some(id)) => format!(
-                        "{id} {}",
-                        fstype.clone().unwrap_or_else(|| "ext2/ext3".into())
-                    ),
+                    ("gnu", Some(id)) => match &fstype {
+                        Some(t) => format!("{id} {t}"),
+                        None => id.to_string(),
+                    },
                     ("bsd", _) => "66".to_string(),
                     _ => String::new(),
                 };
@@ -1118,6 +1158,7 @@ impl RemoteExec for FakeHost {
                                 "mount_root": mount_root,
                                 "cow": cow,
                                 "rotational": false,
+                                "inode_space": self.subvol_at(&root),
                             }})
                             .to_string();
                         }

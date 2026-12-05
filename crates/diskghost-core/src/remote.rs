@@ -744,6 +744,75 @@ printf 'mountinfo\0'
 cat /proc/self/mountinfo 2>/dev/null || true
 "#;
 
+/// Batch `$1…` = paths inside a btrfs filesystem: print one NUL-terminated
+/// subvolume/tree id per input, `-1` when the ioctl proves that input is not
+/// btrfs, or an empty record when the host cannot answer. Python is only a
+/// syscall launcher here; no file content leaves the host.
+pub const SUBVOL_SCRIPT: &str = r#"python3 - "$@" <<'PY' 2>/dev/null
+import ctypes, os, sys
+libc = ctypes.CDLL(None, use_errno=True)
+for p in sys.argv[1:]:
+    v = ""
+    try:
+        b = ctypes.create_string_buffer(504)
+        fd = os.open(p, os.O_RDONLY)
+        try:
+            ctypes.set_errno(0)
+            rc = libc.ioctl(fd, 2180551740, b)  # BTRFS_IOC_GET_SUBVOL_INFO
+            err = ctypes.get_errno()
+        finally:
+            os.close(fd)
+        if rc == 0:
+            v = str(int.from_bytes(b[:8], sys.byteorder)) + ":" + b[296:312].hex()
+        elif err == 25:  # ENOTTY: not btrfs
+            v = "-1"
+    except OSError:
+        pass
+    sys.stdout.write(v + "\0")
+PY
+"#;
+/// Ask the host for the inode namespace of `path`: `-1` when inode numbers
+/// are filesystem-wide, a positive btrfs tree id, or `0` when unknown.
+fn remote_inode_space(x: &dyn RemoteExec, path: &str, fstype: Option<&str>) -> i64 {
+    if fstype.is_none() {
+        // No filesystem-type evidence is not proof of filesystem-wide inode
+        // numbers. Unknown must fail closed.
+        return 0;
+    }
+    if fstype == Some("bcachefs") {
+        // bcachefs also has subvolume inode namespaces. The shell probe
+        // below is the btrfs ioctl, so without agent/statx evidence the only
+        // honest answer here is a distinct internal unknown rather than
+        // filesystem-wide. `-2` tells enumeration not to trust the btrfs
+        // ioctl's ENOTTY answer as proof of a filesystem-wide namespace.
+        return -2;
+    }
+    if fstype != Some("btrfs") {
+        return -1;
+    }
+    let Ok(out) = run(x, &["sh", "-c", SUBVOL_SCRIPT, "sh", path]) else {
+        return 0;
+    };
+    let recs = records(&out.stdout);
+    let Some(first) = recs.first() else {
+        return 0;
+    };
+    let Ok(text) = std::str::from_utf8(first) else {
+        return 0;
+    };
+    let tree = text
+        .trim()
+        .split_once(':')
+        .map_or_else(|| text.trim(), |(t, _)| t);
+    match tree.parse::<i64>() {
+        Ok(v) if v > 0 => v,
+        // ENOTTY here is not evidence of a non-subvolume filesystem: the
+        // caller already classified the filesystem as btrfs. It can also mean
+        // an unsupported compat-ioctl path (notably older 32-bit userspace).
+        _ => 0,
+    }
+}
+
 /// `$1` = metadata flavor, then paths: one NUL-terminated
 /// `size mtime dev ino type` record per path, empty when no portable shell
 /// test can prove the path's state. POSIX type tests cannot distinguish a
@@ -891,6 +960,10 @@ pub struct RemoteRoot {
     /// filesystem, or another encoded path for a bind/subtree mount.
     /// `None` when the host cannot report mountinfo.
     pub mount_root: Option<String>,
+    /// Inode-number namespace evidence at `root`: `-1` when inode numbers
+    /// are filesystem-wide, a positive btrfs subvolume/tree id, or `0` when
+    /// the transport could not prove it.
+    pub inode_space: i64,
 }
 
 pub fn resolve_root(x: &dyn RemoteExec, caps: &Capabilities, path: &str) -> io::Result<RemoteRoot> {
@@ -1019,12 +1092,14 @@ fn resolve_root_flavor(x: &dyn RemoteExec, path: &str, flavor: &str) -> io::Resu
             (reported_mount, mount_root)
         }
     };
+    let inode_space = remote_inode_space(x, &root, fstype.as_deref());
     Ok(RemoteRoot {
         root,
         fsid,
         fstype,
         mount,
         mount_root,
+        inode_space,
     })
 }
 
@@ -1117,6 +1192,10 @@ pub struct RemoteFile {
     /// `st_dev`: with `ino`, the physical file inside one remote filesystem.
     pub dev: u64,
     pub ino: u64,
+    /// Inode namespace evidence (`-1`: filesystem-wide, `0`: unknown,
+    /// positive: btrfs subvolume/tree id).
+    pub subvol: i64,
+    pub subvol_uuid: Option<String>,
 }
 
 /// Every regular file under a root.
@@ -1178,6 +1257,8 @@ pub fn parse_printf_kind(out: &[u8], root: &str, with_dev: bool) -> (Vec<RemoteF
                     mtime_ns,
                     dev,
                     ino,
+                    subvol: 0,
+                    subvol_uuid: None,
                 })
             }
             _ => skipped += 1,
@@ -1398,6 +1479,63 @@ fn fill_missing_dev(
     Ok(())
 }
 
+/// Fill every listed file's inode namespace in positional batches. A scan
+/// root's own tree id is not enough: btrfs may share one anonymous st_dev
+/// across subvolumes (`numdevs=1`), so `-xdev` does not necessarily keep a
+/// parent scan inside one inode namespace. Output is positional and
+/// NUL-framed; a path the host cannot classify stays unknown (`0`).
+fn fill_inode_spaces(
+    x: &dyn RemoteExec,
+    root: &str,
+    root_space: i64,
+    files: &mut [RemoteFile],
+) -> io::Result<()> {
+    if root_space == -1 {
+        for f in files {
+            f.subvol = -1;
+        }
+        return Ok(());
+    }
+    for f in files.iter_mut() {
+        f.subvol = 0;
+        f.subvol_uuid = None;
+    }
+    if root_space == -2 {
+        // bcachefs needs subvolume evidence too, but this shell probe is the
+        // btrfs ioctl; its ENOTTY answer must not become filesystem-wide
+        // identity there.
+        return Ok(());
+    }
+    let abs: Vec<String> = files.iter().map(|f| join_remote(root, &f.path)).collect();
+    if !abs.iter().all(|p| shell_safe(p)) {
+        return Ok(());
+    }
+    let refs: Vec<&str> = abs.iter().map(String::as_str).collect();
+    for range in batches(&refs) {
+        let mut argv = vec!["sh", "-c", SUBVOL_SCRIPT, "sh"];
+        argv.extend(&refs[range.clone()]);
+        let out = run(x, &argv)?;
+        let recs = records(&out.stdout);
+        if recs.len() != range.len() {
+            continue;
+        }
+        for (rec, f) in recs.iter().zip(&mut files[range]) {
+            let Ok(text) = std::str::from_utf8(rec) else {
+                continue;
+            };
+            if let Some((tree, uuid)) = text.trim().split_once(':') {
+                if let Ok(v) = tree.parse::<i64>() {
+                    if v > 0 && uuid.len() == 32 && uuid.bytes().all(|b| b.is_ascii_hexdigit()) {
+                        f.subvol = v;
+                        f.subvol_uuid = Some(uuid.to_string());
+                    }
+                }
+            }
+        }
+    }
+    Ok(())
+}
+
 /// List every regular file under `root` (canonical), staying on its
 /// filesystem.
 pub fn enum_remote(x: &dyn RemoteExec, caps: &Capabilities, root: &str) -> io::Result<Listing> {
@@ -1508,6 +1646,8 @@ pub fn enum_remote_live(
                     mtime_ns: secs.saturating_mul(1_000_000_000),
                     dev: *dev,
                     ino: *ino,
+                    subvol: 0,
+                    subvol_uuid: None,
                 }),
                 _ => {
                     // Gone between find and stat, or unreadable: not
@@ -2434,6 +2574,7 @@ impl AgentExec<'_> {
                     .as_str()
                     .filter(|r| canonical_encoded_namespace(r))
                     .map(str::to_string),
+                inode_space: fs["inode_space"].as_i64().unwrap_or(0),
                 root,
             },
             cow: fs["cow"] == true,
@@ -2494,6 +2635,8 @@ impl AgentExec<'_> {
                     mtime_ns,
                     dev: f["d"].as_u64().unwrap_or(0),
                     ino,
+                    subvol: f["sv"].as_i64().unwrap_or(0),
+                    subvol_uuid: f["su"].as_str().map(str::to_string),
                 });
             } else if let Some(skip) = fr.get("skip") {
                 l.skipped += 1;
@@ -2802,7 +2945,16 @@ impl Opened<'_> {
     pub(crate) fn enumerate(&self, progress: &crate::Progress) -> io::Result<Listing> {
         match &self.tier {
             Tier::Agent(a) => a.enumerate_live(&self.rr.root, progress),
-            Tier::Shell(c) => enum_remote_live(self.x, c, &self.rr.root, progress),
+            Tier::Shell(c) => {
+                let mut listing = enum_remote_live(self.x, c, &self.rr.root, progress)?;
+                fill_inode_spaces(
+                    self.x,
+                    &self.rr.root,
+                    self.rr.inode_space,
+                    &mut listing.files,
+                )?;
+                Ok(listing)
+            }
         }
     }
 

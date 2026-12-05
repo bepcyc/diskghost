@@ -12,7 +12,7 @@
 //! disk fills one location, and each scan only answers for the subtree it
 //! walked.
 //!
-//! # Schema (version 12, `PRAGMA user_version`)
+//! # Schema (version 13, `PRAGMA user_version`)
 //!
 //! ```sql
 //! meta      (key TEXT PRIMARY KEY, value INTEGER NOT NULL)
@@ -48,6 +48,9 @@
 //!                          -- remote coordinate generation; 1 = mountpoint-relative
 //!            evidence_invalidated INTEGER, -- v12: digest evidence was reset;
 //!                          -- no replacement whole-file evidence is known yet
+//!            subvol INTEGER,     -- v13: -1 = filesystem-wide inode namespace,
+//!                          -- 0 = unknown, positive = btrfs subvolume/tree id
+//!            subvol_uuid TEXT,   -- v13: exact btrfs subvolume UUID for positive ids
 //!            PRIMARY KEY (location_id, path)) WITHOUT ROWID
 //! INDEX files_size ON files(size); INDEX files_full ON files(full)
 //! scan_roots (location_id → locations(id) ON DELETE CASCADE,  -- v3
@@ -106,7 +109,7 @@ use crate::walk::{walk, MountEntry};
 use crate::{phase, Options, Progress};
 
 /// Schema version this build reads and writes.
-pub(crate) const SCHEMA_VERSION: i64 = 12;
+pub(crate) const SCHEMA_VERSION: i64 = 13;
 
 /// Coordinate generation written and validated by mountinfo-aware scanners.
 const COORDINATE_VERSION_CURRENT: i64 = 1;
@@ -257,6 +260,16 @@ ALTER TABLE files ADD COLUMN coordinate_version INTEGER NOT NULL DEFAULT 0
     r"
 ALTER TABLE files ADD COLUMN evidence_invalidated INTEGER NOT NULL DEFAULT 0
     CHECK (evidence_invalidated IN (0, 1));
+",
+    // v13: inode-number namespace evidence. btrfs subvolumes number their
+    // inodes independently and the kernel's anonymous st_dev values can be
+    // reused, so a bare (fsid, dev, ino) triple is not a hardlink identity
+    // there. -1 means the filesystem has one inode namespace; 0 means the
+    // scanner could not prove the namespace; a positive value is the btrfs
+    // subvolume/tree id.
+    r"
+ALTER TABLE files ADD COLUMN subvol INTEGER NOT NULL DEFAULT 0 CHECK (subvol >= -1);
+ALTER TABLE files ADD COLUMN subvol_uuid TEXT;
 ",
 ];
 
@@ -1089,7 +1102,7 @@ pub fn is_cow_fs(path: &Path) -> bool {
 }
 
 #[cfg(target_os = "linux")]
-fn statfs_magic(path: &Path) -> Option<u64> {
+pub(crate) fn statfs_magic(path: &Path) -> Option<u64> {
     use std::os::unix::ffi::OsStrExt;
     let c = std::ffi::CString::new(path.as_os_str().as_bytes()).ok()?;
     let mut buf = std::mem::MaybeUninit::<libc::statfs>::uninit();
@@ -1107,7 +1120,7 @@ fn statfs_magic(path: &Path) -> Option<u64> {
 }
 
 #[cfg(not(target_os = "linux"))]
-fn statfs_magic(_path: &Path) -> Option<u64> {
+pub(crate) fn statfs_magic(_path: &Path) -> Option<u64> {
     None
 }
 
@@ -2112,43 +2125,52 @@ fn scan_opened_remote(
     {
         let mut get = tx
             .prepare_cached(
-                "SELECT size, mtime_ns, dev, ino FROM files WHERE location_id = ?1 AND path = ?2",
+                "SELECT size, mtime_ns, dev, ino, subvol, subvol_uuid FROM files WHERE location_id = ?1 AND path = ?2",
             )
             .map_err(db_err)?;
         let mut insert = tx
             .prepare_cached(
-                "INSERT INTO files (location_id, path, size, mtime_ns, dev, ino, seen, coordinate_version) \
-                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8)",
+                "INSERT INTO files (location_id, path, size, mtime_ns, dev, ino, seen, coordinate_version, subvol, subvol_uuid) \
+                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10)",
             )
             .map_err(db_err)?;
         let mut touch = tx
             .prepare_cached(
-                "UPDATE files SET seen = ?3, coordinate_version = ?4 WHERE location_id = ?1 AND path = ?2",
+                "UPDATE files SET seen = ?3, coordinate_version = ?4, subvol = ?5, subvol_uuid = ?6 WHERE location_id = ?1 AND path = ?2",
             )
             .map_err(db_err)?;
         let mut touch_dev = tx
             .prepare_cached(
-                "UPDATE files SET dev = ?3, seen = ?4, coordinate_version = ?5 WHERE location_id = ?1 AND path = ?2",
+                "UPDATE files SET dev = ?3, seen = ?4, coordinate_version = ?5, subvol = ?6, subvol_uuid = ?7 WHERE location_id = ?1 AND path = ?2",
             )
             .map_err(db_err)?;
         let mut reset = tx
             .prepare_cached(
                 "UPDATE files SET size = ?3, mtime_ns = ?4, dev = ?5, ino = ?6, sample = NULL, \
                  full = NULL, md5 = NULL, sha1 = NULL, algo = 'blake3', evidence_invalidated = 1, \
-                 seen = ?7, coordinate_version = ?8 WHERE location_id = ?1 AND path = ?2",
+                 seen = ?7, coordinate_version = ?8, subvol = ?9, subvol_uuid = ?10 WHERE location_id = ?1 AND path = ?2",
             )
             .map_err(db_err)?;
         let mut reset_links = tx
             .prepare_cached(
                 "UPDATE files SET size = ?2, mtime_ns = ?3, dev = ?4, ino = ?5, sample = NULL, \
-                 full = NULL, md5 = NULL, sha1 = NULL, algo = 'blake3', evidence_invalidated = 1 \
-                 WHERE location_id = ?1 AND dev = ?6 AND ino = ?7 AND ino <> 0 AND coordinate_version <> 0",
+                 full = NULL, md5 = NULL, sha1 = NULL, algo = 'blake3', evidence_invalidated = 1, \
+                 subvol = ?8, subvol_uuid = ?9 WHERE location_id = ?1 AND (?8 > 0 OR dev = ?6) AND ino = ?7 \
+                 AND ino <> 0 AND coordinate_version <> 0 AND (?8 = -1 OR (subvol = ?8 AND subvol_uuid = ?9))",
+            )
+            .map_err(db_err)?;
+        let mut invalidate_links = tx
+            .prepare_cached(
+                "UPDATE files SET sample = NULL, full = NULL, md5 = NULL, sha1 = NULL, \
+                 algo = 'blake3', evidence_invalidated = 1 \
+                 WHERE location_id = ?1 AND dev = ?2 AND ino = ?3 AND ino <> 0 AND coordinate_version <> 0 \
+                 AND (?4 = 0 OR subvol = 0 OR subvol_uuid IS NULL)",
             )
             .map_err(db_err)?;
         let mut touch_links = tx
             .prepare_cached(
-                "UPDATE files SET dev = ?2 WHERE location_id = ?1 AND dev = ?3 AND ino = ?4 \
-                 AND ino <> 0 AND coordinate_version <> 0",
+                "UPDATE files SET dev = ?2, subvol = ?5 WHERE location_id = ?1 AND (?5 > 0 OR dev = ?3) AND ino = ?4 \
+                 AND ino <> 0 AND coordinate_version <> 0 AND (?5 <= 0 OR (subvol = ?5 AND subvol_uuid IS ?6))",
             )
             .map_err(db_err)?;
         let mut invalidated_links = Vec::new();
@@ -2164,9 +2186,16 @@ fn scan_opened_remote(
                 to_sql(f.ino),
             );
             sum.seen += 1;
-            let old: Option<(i64, i64, i64, i64)> = get
+            let old: Option<(i64, i64, i64, i64, i64, Option<String>)> = get
                 .query_row(params![loc, f.path], |r| {
-                    Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?))
+                    Ok((
+                        r.get::<_, i64>(0)?,
+                        r.get::<_, i64>(1)?,
+                        r.get::<_, i64>(2)?,
+                        r.get::<_, i64>(3)?,
+                        r.get::<_, i64>(4)?,
+                        r.get::<_, Option<String>>(5)?,
+                    ))
                 })
                 .optional()
                 .map_err(db_err)?;
@@ -2181,17 +2210,30 @@ fn scan_opened_remote(
                             dev,
                             ino,
                             gen,
-                            COORDINATE_VERSION_CURRENT
+                            COORDINATE_VERSION_CURRENT,
+                            f.subvol,
+                            f.subvol_uuid.as_deref()
                         ])
                         .map_err(db_err)?;
                     sum.new += 1;
                 }
-                Some((osize, omtime, odev, oino))
-                    if (osize, omtime, oino) == (size, mtime, ino) && listing.mtimes_exact =>
+                Some((osize, omtime, odev, oino, osubvol, ouuid))
+                    if (osize, omtime, oino) == (size, mtime, ino)
+                        && listing.mtimes_exact
+                        && (f.subvol == -1 || (f.subvol > 0 && f.subvol_uuid.is_some()))
+                        && ((osubvol == f.subvol && ouuid == f.subvol_uuid)
+                            || (osubvol == 0 && f.subvol == -1)) =>
                 {
                     if odev == dev {
                         touch
-                            .execute(params![loc, f.path, gen, COORDINATE_VERSION_CURRENT])
+                            .execute(params![
+                                loc,
+                                f.path,
+                                gen,
+                                COORDINATE_VERSION_CURRENT,
+                                f.subvol,
+                                f.subvol_uuid.as_deref()
+                            ])
                             .map_err(db_err)?;
                     } else {
                         // Correcting or learning st_dev is metadata maintenance,
@@ -2201,13 +2243,21 @@ fn scan_opened_remote(
                         // hardlink alias of the old (dev, ino) follows the same
                         // renumbering instead of splitting into phantom copies.
                         touch_dev
-                            .execute(params![loc, f.path, dev, gen, COORDINATE_VERSION_CURRENT])
+                            .execute(params![
+                                loc,
+                                f.path,
+                                dev,
+                                gen,
+                                COORDINATE_VERSION_CURRENT,
+                                f.subvol,
+                                f.subvol_uuid.as_deref()
+                            ])
                             .map_err(db_err)?;
-                        dev_updates.push((dev, odev, oino));
+                        dev_updates.push((dev, odev, oino, f.subvol, f.subvol_uuid.clone()));
                     }
                     sum.unchanged += 1;
                 }
-                Some((_, _, odev, oino)) => {
+                Some((_, _, odev, oino, _, _)) => {
                     reset
                         .execute(params![
                             loc,
@@ -2217,29 +2267,111 @@ fn scan_opened_remote(
                             dev,
                             ino,
                             gen,
-                            COORDINATE_VERSION_CURRENT
+                            COORDINATE_VERSION_CURRENT,
+                            f.subvol,
+                            f.subvol_uuid.as_deref()
                         ])
                         .map_err(db_err)?;
-                    invalidated_links.push((size, mtime, dev, ino, dev, ino));
+                    invalidated_links.push((
+                        size,
+                        mtime,
+                        dev,
+                        ino,
+                        dev,
+                        ino,
+                        f.subvol,
+                        f.subvol_uuid.clone(),
+                    ));
                     if oino == ino && odev != dev {
-                        invalidated_links.push((size, mtime, dev, ino, odev, oino));
+                        invalidated_links.push((
+                            size,
+                            mtime,
+                            dev,
+                            ino,
+                            odev,
+                            oino,
+                            f.subvol,
+                            f.subvol_uuid.clone(),
+                        ));
                     }
                     sum.changed += 1;
                 }
             }
         }
-        for (new_dev, old_dev, ino) in dev_updates {
+        // Zero means this scan could not prove its inode namespace. Device
+        // renumbering is never propagated on that uncertainty: a bare
+        // (dev, ino) collision is not positive hardlink evidence on a
+        // subvolume filesystem. A positive btrfs tree id reconciles only rows
+        // recorded in that same tree; -1 is a filesystem-wide inode namespace
+        // and needs no subvolume guard.
+        for (new_dev, old_dev, ino, inode_space, inode_uuid) in dev_updates {
+            if inode_space == 0 {
+                continue;
+            }
             for link_loc in &link_locations {
                 touch_links
-                    .execute(params![link_loc, new_dev, old_dev, ino])
+                    .execute(params![
+                        link_loc,
+                        new_dev,
+                        old_dev,
+                        ino,
+                        inode_space,
+                        inode_uuid
+                    ])
                     .map_err(db_err)?;
             }
         }
-        for (size, mtime, dev, ino, key_dev, key_ino) in invalidated_links {
+        // Invalidation is the failure-closed direction: when the namespace
+        // is unknown (`inode_space = 0`) a coordinate collision may be a
+        // hardlink alias whose bytes changed with this inode, so its old
+        // digest is no longer usable evidence. Positive tree ids propagate
+        // only inside the same tree; -1 is filesystem-wide.
+        for (size, mtime, dev, ino, key_dev, key_ino, inode_space, inode_uuid) in invalidated_links
+        {
             for link_loc in &link_locations {
-                reset_links
-                    .execute(params![link_loc, size, mtime, dev, ino, key_dev, key_ino])
-                    .map_err(db_err)?;
+                if inode_space == -1 {
+                    reset_links
+                        .execute(params![
+                            link_loc,
+                            size,
+                            mtime,
+                            dev,
+                            ino,
+                            key_dev,
+                            key_ino,
+                            inode_space,
+                            inode_uuid
+                        ])
+                        .map_err(db_err)?;
+                } else {
+                    if inode_space > 0 {
+                        // Positive tree equality is hardlink evidence; those
+                        // aliases follow the scanned inode's coordinates.
+                        reset_links
+                            .execute(params![
+                                link_loc,
+                                size,
+                                mtime,
+                                dev,
+                                ino,
+                                key_dev,
+                                key_ino,
+                                inode_space,
+                                inode_uuid
+                            ])
+                            .map_err(db_err)?;
+                    }
+                    // Ambiguity is not hardlink proof. Withdraw the digest,
+                    // but leave the row's own coordinates and namespace
+                    // evidence untouched rather than rewriting an independent
+                    // file into the scanned inode. For a positive scanned
+                    // tree this reaches only rows whose own namespace is
+                    // still unknown; for an unknown scanned row it reaches
+                    // every colliding row.
+                    invalidate_links
+                        .execute(params![link_loc, key_dev, key_ino, inode_space])
+                        .map_err(db_err)?;
+                }
             }
         }
     }

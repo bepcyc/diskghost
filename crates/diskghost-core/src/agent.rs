@@ -19,8 +19,8 @@
 //! | request | frames |
 //! |---|---|
 //! | `{"v":2,"op":"hello"}` | `{"v":2,"agent":"diskghost","ver":..,"os":..,"arch":..,"blake3":true}` |
-//! | `{"op":"enumerate","root":"/abs","xdev":true}` | `{"f":{"p":<rel>,"s":<size>,"m":<mtime_ns>,"d":<dev>,"i":<ino>}}`… `{"skip":{"p":<lossy>,"why":..}}`… then `{"end":{"n":<files>,"complete":<bool>,"skipped":<n>}}` |
-//! | `{"op":"stat_fs","root":<path>}` | `{"fs":{"root":<canonical>,"id":<hex or null>,"mount":<path or null>,"mount_root":<encoded namespace path or null>,"cow":<bool>,"rotational":<bool>}}` |
+//! | `{"op":"enumerate","root":"/abs","xdev":true}` | `{"f":{"p":<rel>,"s":<size>,"m":<mtime_ns>,"d":<dev>,"i":<ino>,"sv":<inode-namespace>}}`… `{"skip":{"p":<lossy>,"why":..}}`… then `{"end":{"n":<files>,"complete":<bool>,"skipped":<n>}}` |
+//! | `{"op":"stat_fs","root":<path>}` | `{"fs":{"root":<canonical>,"id":<hex or null>,"mount":<path or null>,"mount_root":<encoded namespace path or null>,"cow":<bool>,"rotational":<bool>,"inode_space":<inode-namespace>}}` |
 //! | `{"op":"hash","paths":[..],"sample":<bool>}` | `{"h":{"p":..,"full":<blake3 hex or null>,"sample":<blake3 hex or null>,"err":<null or msg>}}` per path, then `{"end":{"n":..}}` |
 //! | `{"op":"stat","paths":[..]}` | `{"s":{"p":..,"s":<size>,"m":<mtime_ns>,"d":<dev>,"i":<ino>,"dir":<bool>,"file":<bool>,"err":<null or msg>,"kind":"present"|"missing"|"permission"|"error"}}` per path, then `{"end":{"n":..}}` |
 //!
@@ -140,6 +140,11 @@ fn enumerate(req: &Value, out: &mut dyn Write) -> io::Result<()> {
         Err(e) => return emit(out, &error("not_found", e.to_string())),
     }
     let xdev = req.get("xdev").and_then(Value::as_bool).unwrap_or(true);
+    // A non-subvolume filesystem needs no per-file ioctl. Where the root is
+    // btrfs (or cannot be classified), each file carries its own tree id:
+    // `find -xdev` semantics cannot prove one namespace when btrfs uses a
+    // shared anonymous st_dev (`numdevs=1`).
+    let root_inode_space = inode_space(root);
     let opts = Options {
         same_file_system: xdev,
         skip_remote: true,
@@ -177,8 +182,13 @@ fn enumerate(req: &Value, out: &mut dyn Write) -> io::Result<()> {
                 (Ok(st), Ok(rel)) => match rel.to_str() {
                     Some(rel) if !rel.is_empty() => {
                         n += 1;
+                        let (subvol, subvol_uuid) = if root_inode_space == -1 {
+                            (-1, None)
+                        } else {
+                            inode_identity(p)
+                        };
                         json!({"f": {"p": rel, "s": st.size, "m": st.mtime_ns,
-                                     "d": st.dev, "i": st.ino}})
+                                     "d": st.dev, "i": st.ino, "sv": subvol, "su": subvol_uuid}})
                     }
                     _ => {
                         skipped += 1;
@@ -278,6 +288,7 @@ fn stat_fs(req: &Value, out: &mut dyn Write) -> io::Result<()> {
             "mount_root": mount.as_ref().and_then(|(_, r)| r.as_deref()),
             "cow": crate::index::is_cow_fs(&canon),
             "rotational": crate::rotational::is_rotational(&canon),
+            "inode_space": inode_space(&canon),
         }}),
     )
 }
@@ -343,6 +354,39 @@ fn mount_info(path: &Path) -> Option<(PathBuf, Option<String>)> {
 #[cfg(not(unix))]
 fn mount_info(_path: &Path) -> Option<(PathBuf, Option<String>)> {
     None
+}
+
+/// Inode-number namespace evidence of `path`: a positive btrfs tree id,
+/// `-1` when the ioctl proves inode numbers are filesystem-wide, or `0`
+/// when the host cannot prove either.
+fn inode_identity(path: &Path) -> (i64, Option<String>) {
+    match crate::btrfs::subvol(path) {
+        Ok(sv) => (sv.treeid.min(i64::MAX as u64) as i64, Some(sv.uuid)),
+        Err(e) if e.raw_os_error() == Some(libc::ENOTTY) => {
+            match crate::index::statfs_magic(path) {
+                Some(0x9123_683e) | Some(0xca45_1a4e) => (0, None),
+                _ => (-1, None),
+            }
+        }
+        Err(_) => (0, None),
+    }
+}
+
+fn inode_space(path: &Path) -> i64 {
+    match crate::btrfs::subvol(path) {
+        Ok(sv) => sv.treeid.min(i64::MAX as u64) as i64,
+        Err(e) if e.raw_os_error() == Some(libc::ENOTTY) => {
+            // ENOTTY only proves "this exact ioctl was not accepted". On
+            // btrfs it can also be an unsupported compat-ioctl path (notably
+            // older 32-bit userspace), and bcachefs has subvolume inode
+            // namespaces too. Those are unknown, never filesystem-wide.
+            match crate::index::statfs_magic(path) {
+                Some(0x9123_683e) | Some(0xca45_1a4e) => 0,
+                _ => -1,
+            }
+        }
+        Err(_) => 0,
+    }
 }
 
 /// `statfs.f_fsid` as GNU `stat -f -c %i` prints it: the two 32-bit words,
