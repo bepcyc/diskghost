@@ -433,6 +433,86 @@ fn an_incomplete_fixed_btrfs_scan_keeps_the_superseded_fake_mount_location() {
 }
 
 #[test]
+fn a_plain_fsid_btrfs_scan_rebases_pre_mountinfo_rows_into_the_mount_coordinate() {
+    let scan = "/storage/remote";
+    let target = format!("{scan}/indexed");
+    let file = format!("{target}/shared.bin");
+    let h = FakeHost::linux()
+        .with_mount(Some("/"))
+        .with_gnu_stat_mount_for_test(scan)
+        .with_fsid_under_for_test(scan, "b7f5ca11")
+        .with_dev_under_for_test(scan, 200);
+    let ino = h.put(&file, b"f", T0);
+    let e = Estate::new("remote-btrfs-plain-fsid-rebase");
+    let uuid = "ssh://dg-test/b7f5ca11";
+    e.idx
+        .conn
+        .execute(
+            "INSERT INTO locations (uuid, host, root, online, transport)              VALUES (?1, 'ssh://dg-test', ?2, 1, 'shell')",
+            rusqlite::params![uuid, scan],
+        )
+        .unwrap();
+    let loc: i64 = e
+        .idx
+        .conn
+        .query_row("SELECT id FROM locations WHERE uuid = ?1", [uuid], |r| {
+            r.get(0)
+        })
+        .unwrap();
+    e.idx
+        .conn
+        .execute(
+            "INSERT INTO scan_roots (location_id, path) VALUES (?1, 'indexed')",
+            [loc],
+        )
+        .unwrap();
+    e.idx
+        .conn
+        .execute(
+            "INSERT INTO files (location_id, path, size, mtime_ns, dev, ino, algo, full, seen)              VALUES (?1, 'indexed/shared.bin', 1, ?2, 0, ?3, 'md5', ?4, 1)",
+            rusqlite::params![loc, T0 as i64, ino as i64, vec![7u8; 16]],
+        )
+        .unwrap();
+
+    let sum = e
+        .add_remote(&format!("ssh://dg-test/{target}"), &h)
+        .unwrap();
+    assert_eq!(sum.uuid, uuid);
+    assert_eq!(sum.unchanged, 1, "the rebased row must keep its evidence");
+    assert_eq!(scan_roots_of(&e, uuid), ["storage/remote/indexed"]);
+    let row: (String, i64, i64, Vec<u8>, String) = e
+        .idx
+        .conn
+        .query_row(
+            "SELECT path, dev, ino, full, algo FROM files WHERE location_id = ?1",
+            [loc],
+            |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?)),
+        )
+        .unwrap();
+    assert_eq!(
+        row,
+        (
+            "storage/remote/indexed/shared.bin".to_string(),
+            200,
+            ino as i64,
+            vec![7u8; 16],
+            "md5".to_string()
+        ),
+        "the old coordinate must be rebased rather than coexist as a phantom copy"
+    );
+    let count: i64 = e
+        .idx
+        .conn
+        .query_row(
+            "SELECT COUNT(*) FROM files WHERE location_id = ?1",
+            [loc],
+            |r| r.get(0),
+        )
+        .unwrap();
+    assert_eq!(count, 1);
+}
+
+#[test]
 fn btrfs_subvolume_availability_is_probed_at_a_scan_root_not_the_parent_mount() {
     let scan = "/storage/remote";
     let mut h = FakeHost::linux()

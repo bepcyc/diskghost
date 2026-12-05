@@ -1350,6 +1350,61 @@ fn remote_volume_parts(
     }
 }
 
+/// The prefix that moves rows written relative to `old_root` into rows
+/// relative to `new_root` inside the same remote filesystem namespace. The
+/// corrected mount root must be an ancestor of the old coordinate root; if it
+/// is not, rewriting the rows would be a guess and the scan must fail rather
+/// than mix two path coordinate systems in one location.
+fn remote_coordinate_rebase_prefix(old_root: &str, new_root: &str) -> io::Result<Option<String>> {
+    if old_root == new_root {
+        return Ok(None);
+    }
+    let ancestor = if new_root == "/" {
+        "/".to_string()
+    } else {
+        format!("{new_root}/")
+    };
+    let Some(prefix) = old_root.strip_prefix(&ancestor) else {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            format!(
+                "remote filesystem coordinate changed from {old_root:?} to {new_root:?},                  which is not its ancestor; indexed rows were left unchanged"
+            ),
+        ));
+    };
+    if prefix.is_empty() {
+        return Ok(None);
+    }
+    Ok(Some(prefix.to_string()))
+}
+
+/// Rebase existing scan roots and file rows after mountinfo-aware resolution
+/// corrects the root of the same remote filesystem. Released shell scans could
+/// mistake an unmounted btrfs subvolume boundary for its mountpoint; without
+/// this mechanical rebase the old rows would be read against the corrected
+/// mount root as phantom absolute paths.
+fn rebase_remote_coordinate_rows(
+    tx: &rusqlite::Transaction<'_>,
+    loc: i64,
+    old_root: &str,
+    new_root: &str,
+) -> io::Result<()> {
+    let Some(prefix) = remote_coordinate_rebase_prefix(old_root, new_root)? else {
+        return Ok(());
+    };
+    tx.execute(
+        "UPDATE scan_roots SET path = CASE WHEN path = '' THEN ?2 ELSE ?2 || '/' || path END          WHERE location_id = ?1",
+        params![loc, prefix],
+    )
+    .map_err(db_err)?;
+    tx.execute(
+        "UPDATE files SET path = ?2 || '/' || path WHERE location_id = ?1",
+        params![loc, prefix],
+    )
+    .map_err(db_err)?;
+    Ok(())
+}
+
 /// Whether mountpoint-relative `scan_root` covers mountpoint-relative
 /// `target` in whole path components. Both are canonical; `''` is the volume
 /// root.
@@ -1548,6 +1603,12 @@ fn scan_opened_remote(
     };
 
     let tx = idx.conn.unchecked_transaction().map_err(db_err)?;
+    let old_root: Option<String> = tx
+        .query_row("SELECT root FROM locations WHERE uuid = ?1", [&uuid], |r| {
+            r.get(0)
+        })
+        .optional()
+        .map_err(db_err)?;
     let loc: i64 = tx
         .query_row(
             "INSERT INTO locations (uuid, host, root, online, last_seen, cow, transport) \
@@ -1566,6 +1627,9 @@ fn scan_opened_remote(
             |r| r.get(0),
         )
         .map_err(db_err)?;
+    if let Some(old_root) = old_root {
+        rebase_remote_coordinate_rows(&tx, loc, &old_root, &base)?;
+    }
     // The folder given, relative to the mountpoint (as for a local volume).
     tx.execute(
         "INSERT OR IGNORE INTO scan_roots (location_id, path) VALUES (?1, ?2)",
