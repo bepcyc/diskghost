@@ -462,6 +462,9 @@ pub(crate) struct FakeHost {
     pub(crate) os: String,
     pub(crate) tools: Vec<&'static str>,
     pub(crate) printf: bool,
+    /// Whether fake `find -printf` prints GNU's fixed-width `%T@` fraction.
+    /// Android toybox accepts `-printf` but prints nanoseconds unpadded.
+    pub(crate) printf_time_exact: bool,
     /// Whether fake `find -printf` supports `%D`.
     pub(crate) printf_dev: bool,
     /// `gnu`, `bsd` or `none`.
@@ -526,6 +529,7 @@ impl FakeHost {
             os: "Linux".into(),
             tools: vec!["b3sum", "md5sum", "sha1sum", "find", "stat"],
             printf: true,
+            printf_time_exact: true,
             printf_dev: true,
             stat: "gnu",
             home: "/home/u".into(),
@@ -879,10 +883,11 @@ impl RemoteExec for FakeHost {
                 for t in ["b3sum", "md5sum", "sha1sum", "find", "stat"] {
                     o += &format!("tool {t} {}\n", if has(t) { "yes" } else { "no" });
                 }
-                o += &format!("printf {}\n", if self.printf { "yes" } else { "no" });
+                let printf_exact = self.printf && self.printf_time_exact;
+                o += &format!("printf {}\n", if printf_exact { "yes" } else { "no" });
                 o += &format!(
                     "printf_dev {}\n",
-                    if self.printf && self.printf_dev {
+                    if printf_exact && self.printf_dev {
                         "yes"
                     } else {
                         "no"

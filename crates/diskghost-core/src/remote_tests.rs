@@ -131,6 +131,76 @@ fn probe_runs_one_call_in_a_fixed_order() {
 }
 
 #[test]
+#[cfg(unix)]
+fn the_probe_requires_fixed_width_nanosecond_printf_time() {
+    use std::os::unix::fs::PermissionsExt;
+
+    let run_probe = |e: &Estate, name: &str, time: &str| {
+        let bin = e.loc(name);
+        let find = bin.join("find");
+        write(
+            &find,
+            format!(
+                "#!/bin/sh\ncase \"$*\" in\n  *%T@*) printf '%s\\n' '{time}' ;;\n  *%D*) printf '123\\n' ;;\nesac\nexit 0\n"
+            )
+            .as_bytes(),
+        );
+        std::fs::set_permissions(&find, std::fs::Permissions::from_mode(0o755)).unwrap();
+        let path = format!(
+            "{}:{}",
+            bin.display(),
+            std::env::var("PATH").unwrap_or_else(|_| "/usr/bin:/bin".into())
+        );
+        std::process::Command::new("sh")
+            .arg("-c")
+            .arg(PROBE_SCRIPT)
+            .env("PATH", path)
+            .output()
+            .unwrap()
+    };
+
+    let e = Estate::new("remote-probe-printf-time");
+    let gnu = run_probe(&e, "gnu-bin", "1230768000.0000000000");
+    let gnu_out = String::from_utf8_lossy(&gnu.stdout);
+    assert!(gnu.status.success(), "{gnu:?}");
+    assert!(gnu_out.lines().any(|l| l == "printf yes"), "{gnu_out}");
+    assert!(gnu_out.lines().any(|l| l == "printf_dev yes"), "{gnu_out}");
+
+    let toybox = run_probe(&e, "toybox-bin", "1230768000.0");
+    let toybox_out = String::from_utf8_lossy(&toybox.stdout);
+    assert!(toybox.status.success(), "{toybox:?}");
+    assert!(toybox_out.lines().any(|l| l == "printf no"), "{toybox_out}");
+    assert!(
+        !toybox_out.lines().any(|l| l == "printf_dev yes"),
+        "{toybox_out}"
+    );
+}
+
+#[test]
+fn imprecise_printf_time_falls_back_to_coarse_stat_evidence() {
+    let mut h = FakeHost::linux();
+    h.printf_time_exact = false;
+    h.put("/storage/a", b"a", T0);
+    let c = caps(&h);
+    assert!(!c.find_printf);
+    assert!(!c.find_dev);
+    let l = enum_remote(&h, &c, "/storage").unwrap();
+    assert!(l.complete);
+    assert!(!l.mtimes_exact);
+    assert_eq!(l.files.len(), 1);
+    assert_eq!(l.files[0].mtime_ns, T0 / 1_000_000_000 * 1_000_000_000);
+    assert_eq!(
+        h.count(|c| c[0] == "find" && c.contains(&"-printf".to_string())),
+        0,
+        "imprecise printf time must use the whole-second fallback"
+    );
+    assert_eq!(
+        h.count(|c| c[0] == "find" && c.contains(&"-print0".to_string())),
+        1
+    );
+}
+
+#[test]
 fn hash_tool_chain_degrades_b3sum_md5sum_sha1sum() {
     let c = caps(&FakeHost::linux().with_tools(&["md5sum", "sha1sum", "find", "stat"]));
     assert_eq!(c.hash, HashAlgo::Md5);
@@ -219,6 +289,7 @@ fn gnu_enumeration_is_one_find_call_on_one_filesystem() {
     let c = caps(&h);
     let l = enum_remote(&h, &c, "/storage").unwrap();
     assert!(l.complete);
+    assert!(l.mtimes_exact);
     let names: Vec<&str> = l.files.iter().map(|f| f.path.as_str()).collect();
     assert_eq!(names, ["a", "d/b"]);
     assert_eq!(l.files[0].mtime_ns, T0);
@@ -4572,6 +4643,78 @@ fn an_unprobeable_directory_occupant_stays_inert_unknown_evidence() {
     assert!(
         report.groups.is_empty(),
         "the locked occupant must not become a confirmed duplicate: {report:#?}"
+    );
+}
+
+#[test]
+fn whole_second_fallback_scan_evidence_does_not_keep_an_unknown_rows_digest() {
+    let scan = "/storage/remote";
+    let target = format!("{scan}/indexed");
+    let file = format!("{target}/shared.bin");
+    let mut h = btrfs_boundary_fixture(scan);
+    h.printf = false;
+    let second = T0 / 1_000_000_000 * 1_000_000_000;
+    let ino = h.put(&file, b"bbbb", second + 987_654_321);
+
+    let e = Estate::new("remote-whole-second-scan-touch");
+    let uuid = "ssh://dg-test/b7f5ca11";
+    let loc = seed_remote_location(&e, uuid, "/");
+    seed_scan_root(&e, loc, "");
+    let original = FakeHost::digest("md5sum", b"aaaa");
+    // This row is already lexically at the current coordinate. A whole-second
+    // fallback listing sees the same truncated metadata as the old row even
+    // though the bytes changed within that second.
+    seed_file(
+        &e,
+        loc,
+        "storage/remote/indexed/shared.bin",
+        4,
+        0,
+        ino,
+        Some(original.clone()),
+    );
+    e.idx
+        .conn
+        .execute(
+            "UPDATE files SET mtime_ns = ?3 WHERE location_id = ?1 AND path = ?2",
+            rusqlite::params![loc, "storage/remote/indexed/shared.bin", second as i64],
+        )
+        .unwrap();
+    write(&e.loc("lv").join("shared.bin"), b"aaaa");
+    e.add("lv");
+
+    let outcome = scan_unless_covered(&e, &target, &h);
+    assert!(matches!(
+        outcome,
+        crate::index::RemoteIndexOutcome::Indexed(_)
+    ));
+    let row: (i64, Option<Vec<u8>>) = e
+        .idx
+        .conn
+        .query_row(
+            "SELECT coordinate_version, full FROM files WHERE location_id = ?1 AND path = ?2",
+            rusqlite::params![loc, "storage/remote/indexed/shared.bin"],
+            |r| Ok((r.get(0)?, r.get(1)?)),
+        )
+        .unwrap();
+    assert_eq!(row.0, 1, "the scan did observe this current path");
+    assert_ne!(
+        row.1,
+        Some(original),
+        "whole-second equality must not preserve digest evidence for changed bytes"
+    );
+    assert_eq!(
+        row.1,
+        Some(FakeHost::digest("b3sum", b"bbbb")),
+        "the current bytes are rehashed instead"
+    );
+    let report = e.report(&crate::index_report::IndexReportOptions {
+        min_size: 1,
+        ..Default::default()
+    });
+    assert!(
+        report.groups.is_empty(),
+        "the stale original bytes must not form a phantom duplicate: {report:#?}"
     );
 }
 

@@ -34,8 +34,10 @@
 //!
 //! 1. [`probe`] (one ssh call): `uname -s`; which of `b3sum`, `md5sum`,
 //!    `sha1sum`, `find`, `stat` exist (`command -v`); whether `find` takes
-//!    `-printf` (a tiny test run — BSD and BusyBox `find` lack it); which
-//!    `stat` dialect answers (GNU `-c` or BSD `-f`). A host with none of the
+//!    `-printf` with a fixed-width nanosecond `%T@` (a tiny test run — BSD
+//!    and BusyBox `find` lack it, and toybox prints `%T@` with unpadded
+//!    nanoseconds, so it is not exact evidence); which `stat` dialect answers
+//!    (GNU `-c` or BSD `-f`). A host with none of the
 //!    three hash tools is unusable, and the error names what was probed.
 //! 2. [`resolve_root`] (one call): `cd` + `pwd -P` canonicalises the root;
 //!    GNU `stat -f -c '%i %T'` gives the filesystem id and type (BSD: the
@@ -661,7 +663,10 @@ pub struct Capabilities {
     pub os: String,
     /// The probed tools that exist, in probe order.
     pub tools: Vec<String>,
-    /// `find` takes `-printf` (GNU find).
+    /// `find -printf` is available and its `%T@` uses a fixed-width
+    /// nanosecond fraction. Toybox also accepts `-printf`, but prints the
+    /// nanoseconds as an unpadded integer after the dot; that is neither a
+    /// decimal exact timestamp nor distinguishable from one after the fact.
     pub find_printf: bool,
     /// `find -printf` can report the decimal st_dev as `%D`.
     pub find_dev: bool,
@@ -680,9 +685,25 @@ for t in b3sum md5sum sha1sum find stat; do
   if command -v "$t" >/dev/null 2>&1; then echo "tool $t yes"; else echo "tool $t no"; fi
 done
 if find / -maxdepth 0 -printf '' >/dev/null 2>&1; then
-  echo "printf yes"
-  d=$(find / -maxdepth 0 -printf '%D' 2>/dev/null)
-  case "$d" in ''|*[!0-9]*) echo "printf_dev no" ;; *) echo "printf_dev yes" ;; esac
+  t=$(find / -maxdepth 0 -printf '%T@' 2>/dev/null)
+  exact=0
+  case "$t" in
+    *.*)
+      frac=${t#*.}
+      case "$frac" in
+        ''|*[!0-9]*) ;;
+        *) [ "${#frac}" -eq 10 ] && exact=1 ;;
+      esac
+      ;;
+  esac
+  if [ "$exact" = 1 ]; then
+    echo "printf yes"
+    d=$(find / -maxdepth 0 -printf '%D' 2>/dev/null)
+    case "$d" in ''|*[!0-9]*) echo "printf_dev no" ;; *) echo "printf_dev yes" ;; esac
+  else
+    echo "printf no"
+    echo "printf_dev no"
+  fi
 else
   echo "printf no"
   echo "printf_dev no"
@@ -1110,6 +1131,10 @@ pub struct Listing {
     pub skip_paths: Vec<String>,
     /// `find` finished without error: rows not listed are really gone.
     pub complete: bool,
+    /// File mtimes are nanosecond-exact. The no-`printf` shell fallback knows
+    /// only whole seconds, so equality of its mtime is not positive evidence
+    /// that unchanged metadata still describes the same bytes.
+    pub mtimes_exact: bool,
 }
 
 /// Parse `find -printf '%s\t%T@\t%i\t%p\0'` output of a scan of `root`.
@@ -1416,6 +1441,7 @@ pub fn enum_remote_live(
             skipped,
             skip_paths: Vec::new(),
             complete: out.code == 0,
+            mtimes_exact: true,
         });
     }
     // No -printf: names first, then sizes, times and inodes in batches.
@@ -1499,6 +1525,7 @@ pub fn enum_remote_live(
         skipped,
         skip_paths: Vec::new(),
         complete,
+        mtimes_exact: false,
     })
 }
 
@@ -2440,7 +2467,10 @@ impl AgentExec<'_> {
                 }
             },
         )?;
-        let mut l = Listing::default();
+        let mut l = Listing {
+            mtimes_exact: true,
+            ..Listing::default()
+        };
         let mut ended = false;
         for fr in &frames {
             if let Some(e) = agent_error(fr) {

@@ -1563,6 +1563,7 @@ fn prepare_remote_coordinate_repair(
     boundary_root: &str,
     new_root: &str,
     listing: &[crate::remote::RemoteFile],
+    listing_mtimes_exact: bool,
 ) -> io::Result<Option<CoordinateRepairPlan>> {
     let Some(prefix) = remote_coordinate_rebase_prefix(boundary_root, new_root)? else {
         return Ok(None);
@@ -1585,12 +1586,14 @@ fn prepare_remote_coordinate_repair(
     for sample in &samples {
         let correct_coordinate = sample.path.as_str();
         let legacy_coordinate = transformed_coordinate(&prefix, &sample.path);
-        let correct_listed = listed
-            .get(correct_coordinate)
-            .is_some_and(|f| coordinate_listing_evidence(sample, f));
-        let legacy_listed = listed
-            .get(legacy_coordinate.as_str())
-            .is_some_and(|f| coordinate_listing_evidence(sample, f));
+        let correct_listed = listing_mtimes_exact
+            && listed
+                .get(correct_coordinate)
+                .is_some_and(|f| coordinate_listing_evidence(sample, f));
+        let legacy_listed = listing_mtimes_exact
+            && listed
+                .get(legacy_coordinate.as_str())
+                .is_some_and(|f| coordinate_listing_evidence(sample, f));
         let evidence = coordinate_evidence(correct_listed, legacy_listed);
         let file_index = files.len();
         files.push(FileCoordinateRepair {
@@ -2026,6 +2029,7 @@ fn scan_opened_remote(
                             &boundary,
                             &base,
                             &listing.files,
+                            listing.mtimes_exact,
                         )?;
                     }
                     // Equal target/mount identities prove that this plain
@@ -2078,7 +2082,7 @@ fn scan_opened_remote(
     {
         let mut get = tx
             .prepare_cached(
-                "SELECT size, mtime_ns, dev, ino FROM files WHERE location_id = ?1 AND path = ?2",
+                "SELECT size, mtime_ns, dev, ino, coordinate_version FROM files WHERE location_id = ?1 AND path = ?2",
             )
             .map_err(db_err)?;
         let mut insert = tx
@@ -2114,9 +2118,9 @@ fn scan_opened_remote(
                 to_sql(f.ino),
             );
             sum.seen += 1;
-            let old: Option<(i64, i64, i64, i64)> = get
+            let old: Option<(i64, i64, i64, i64, i64)> = get
                 .query_row(params![loc, f.path], |r| {
-                    Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?))
+                    Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?))
                 })
                 .optional()
                 .map_err(db_err)?;
@@ -2136,8 +2140,9 @@ fn scan_opened_remote(
                         .map_err(db_err)?;
                     sum.new += 1;
                 }
-                Some((osize, omtime, odev, oino))
-                    if (osize, omtime, oino) == (size, mtime, ino) =>
+                Some((osize, omtime, odev, oino, oversion))
+                    if (osize, omtime, oino) == (size, mtime, ino)
+                        && (oversion != 0 || listing.mtimes_exact) =>
                 {
                     if odev == dev {
                         touch
