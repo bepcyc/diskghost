@@ -506,7 +506,7 @@ fn load_locations(idx: &Index, probe: &Probe) -> io::Result<Vec<Loc>> {
         let remote = is_remote_host(&host);
         let available = if remote {
             root.to_str()
-                .is_some_and(|r| (probe.remote_online)(&host, r))
+                .is_some_and(|r| (probe.remote_online)(&host, r, &uuid))
         } else {
             (probe.online)(&root, &uuid)
         };
@@ -797,7 +797,35 @@ pub(crate) fn filesystem_of(uuid: &str) -> &str {
     // A remote uuid is already one filesystem namespace: `ssh://host/<fs id>`,
     // its mountpoint-suffixed conservative form, or `ssh://host:<folder>`
     // when the host told no usable fs id.
-    if uuid.starts_with("ssh://") || uuid.starts_with("adb://") || uuid.starts_with("dev:") {
+    if uuid.starts_with("ssh://") || uuid.starts_with("adb://") {
+        // A mount namespace suffix does not change inode identity: inode
+        // numbers are still filesystem-wide. Strip only the explicit
+        // suffix markers; an `@` may also be part of `user@host` or of a
+        // fallback folder name.
+        // In the fsid form the first slash ends the authority. A fallback
+        // `host:<folder>` uuid has a colon immediately before that slash;
+        // leave those whole even when the folder name contains a marker.
+        let Some(scheme_end) = uuid.find("://").map(|i| i + 3) else {
+            return uuid;
+        };
+        let Some(slash) = uuid[scheme_end..].find('/').map(|i| scheme_end + i) else {
+            return uuid;
+        };
+        if slash == scheme_end || uuid.as_bytes()[slash - 1] == b':' {
+            return uuid;
+        }
+        let component_end = uuid[slash + 1..]
+            .find('/')
+            .map_or(uuid.len(), |i| slash + 1 + i);
+        for marker in ["@root:", "@mount:"] {
+            if let Some(pos) = uuid[..component_end].rfind(marker) {
+                if pos > slash {
+                    return &uuid[..pos];
+                }
+            }
+        }
+        uuid
+    } else if uuid.starts_with("dev:") {
         uuid
     } else {
         uuid.split_once(':').map_or(uuid, |(fs, _)| fs)

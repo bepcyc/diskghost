@@ -20,7 +20,7 @@
 //! |---|---|
 //! | `{"v":1,"op":"hello"}` | `{"v":1,"agent":"diskghost","ver":..,"os":..,"arch":..,"blake3":true}` |
 //! | `{"op":"enumerate","root":"/abs","xdev":true}` | `{"f":{"p":<rel>,"s":<size>,"m":<mtime_ns>,"d":<dev>,"i":<ino>}}`… `{"skip":{"p":<lossy>,"why":..}}`… then `{"end":{"n":<files>,"complete":<bool>,"skipped":<n>}}` |
-//! | `{"op":"stat_fs","root":<path>}` | `{"fs":{"root":<canonical>,"id":<hex or null>,"mount":<path or null>,"cow":<bool>,"rotational":<bool>}}` |
+//! | `{"op":"stat_fs","root":<path>}` | `{"fs":{"root":<canonical>,"id":<hex or null>,"mount":<path or null>,"mount_root":<path or null>,"cow":<bool>,"rotational":<bool>}}` |
 //! | `{"op":"hash","paths":[..],"sample":<bool>}` | `{"h":{"p":..,"full":<blake3 hex or null>,"sample":<blake3 hex or null>,"err":<null or msg>}}` per path, then `{"end":{"n":..}}` |
 //!
 //! Any failure of a request is one `{"error":{"code":..,"msg":..}}` frame
@@ -220,66 +220,32 @@ fn stat_fs(req: &Value, out: &mut dyn Write) -> io::Result<()> {
     let Some(canon_s) = canon.to_str() else {
         return emit(out, &error("bad_request", "root is not UTF-8"));
     };
-    let mount = mount_point(&canon);
+    let mount = mount_info(&canon);
     emit(
         out,
         &json!({"fs": {
             "root": canon_s,
             "id": fs_id(&canon),
-            "mount": mount.as_deref().and_then(Path::to_str),
+            "mount": mount.as_ref().and_then(|(m, _)| m.to_str()),
+            "mount_root": mount.as_ref().and_then(|(_, r)| r.as_deref()),
             "cow": crate::index::is_cow_fs(&canon),
             "rotational": crate::rotational::is_rotational(&canon),
         }}),
     )
 }
 
-/// The mountpoint covering `path`, as GNU `stat -c %m` prints it. Read
-/// mountinfo rather than climbing same-device ancestors: a bind mount inside
-/// the same filesystem shares the device but is still another mountpoint.
+/// The mountpoint and exposed subtree root covering `path`. Read mountinfo
+/// rather than climbing same-device ancestors: a bind mount inside the same
+/// filesystem shares the device but is still another mountpoint.
 #[cfg(target_os = "linux")]
-fn mount_point(path: &Path) -> Option<PathBuf> {
+fn mount_info(path: &Path) -> Option<(PathBuf, Option<String>)> {
     let info = std::fs::read_to_string("/proc/self/mountinfo").ok()?;
-    let path = path.to_str()?;
-    let mut best: Option<(usize, PathBuf)> = None;
-    for line in info.lines() {
-        let fields: Vec<&str> = line.split_whitespace().collect();
-        let Some(mount) = fields.get(4).map(|m| unescape_mountinfo(m)) else {
-            continue;
-        };
-        if (mount == "/" || path == mount || path.starts_with(&format!("{mount}/")))
-            && best.as_ref().is_none_or(|(n, _)| mount.len() > *n)
-        {
-            best = Some((mount.len(), PathBuf::from(mount)));
-        }
-    }
-    best.map(|(_, m)| m)
-}
-
-/// mountinfo octal-escapes space, tab, newline and backslash as `\040` etc.
-#[cfg(target_os = "linux")]
-fn unescape_mountinfo(s: &str) -> String {
-    let b = s.as_bytes();
-    let mut out = Vec::with_capacity(b.len());
-    let mut i = 0;
-    while i < b.len() {
-        if b[i] == b'\\' && i + 3 < b.len() {
-            let oct = &s[i + 1..i + 4];
-            if oct.bytes().all(|c| matches!(c, b'0'..=b'7')) {
-                if let Ok(n) = u8::from_str_radix(oct, 8) {
-                    out.push(n);
-                    i += 4;
-                    continue;
-                }
-            }
-        }
-        out.push(b[i]);
-        i += 1;
-    }
-    String::from_utf8_lossy(&out).into_owned()
+    let entry = crate::mountinfo::covering(&info, path.to_str()?)?;
+    Some((PathBuf::from(entry.point), Some(entry.root)))
 }
 
 #[cfg(all(unix, not(target_os = "linux")))]
-fn mount_point(path: &Path) -> Option<PathBuf> {
+fn mount_info(path: &Path) -> Option<(PathBuf, Option<String>)> {
     use std::os::unix::fs::MetadataExt;
     let dev = std::fs::metadata(path).ok()?.dev();
     let mut top = path.to_path_buf();
@@ -289,11 +255,11 @@ fn mount_point(path: &Path) -> Option<PathBuf> {
             _ => break,
         }
     }
-    Some(top)
+    Some((top, None))
 }
 
 #[cfg(not(unix))]
-fn mount_point(_path: &Path) -> Option<PathBuf> {
+fn mount_info(_path: &Path) -> Option<(PathBuf, Option<String>)> {
     None
 }
 

@@ -611,7 +611,7 @@ impl Index {
     /// locations are probed as usual.
     pub fn status_without_remote_probe(&self) -> io::Result<Vec<LocationStatus>> {
         self.status_with(&Probe {
-            remote_online: &|_, _| false,
+            remote_online: &|_, _, _| false,
             ..Probe::REAL
         })
     }
@@ -661,7 +661,7 @@ impl Index {
                 .collect();
             let online = if crate::remote::is_remote_host(&host) {
                 root.to_str()
-                    .is_some_and(|r| (probe.remote_online)(&host, r))
+                    .is_some_and(|r| (probe.remote_online)(&host, r, &uuid))
             } else {
                 (probe.online)(&root, &uuid)
             };
@@ -1125,7 +1125,7 @@ pub(crate) struct Probe<'a> {
     /// Told every file whose content is read.
     pub(crate) on_read: &'a (dyn Fn(&Path) + Sync),
     /// Whether a remote location (`host` column, root) is reachable now.
-    pub(crate) remote_online: &'a dyn Fn(&str, &str) -> bool,
+    pub(crate) remote_online: &'a dyn Fn(&str, &str, &str) -> bool,
     /// Runs `zfs` with these arguments (the ZFS delta only).
     pub(crate) zfs: &'a dyn Fn(&[String]) -> io::Result<String>,
     /// Link count of a file inside a snapshot (`<mnt>/.zfs/snapshot/…`).
@@ -1316,8 +1316,11 @@ fn remote_volume_parts(
     host: &str,
     rr: &crate::remote::RemoteRoot,
 ) -> (String, String, String) {
-    match (&rr.fsid, &rr.mount) {
-        (Some(id), Some(mount)) => {
+    match (
+        crate::remote::filesystem_namespace(rr),
+        (&rr.fsid, &rr.mount),
+    ) {
+        (Some((id, namespace)), (Some(_), Some(mount))) => {
             // resolve_root checked that `mount` is a path prefix of root.
             let prefix = rr
                 .root
@@ -1325,16 +1328,12 @@ fn remote_volume_parts(
                 .unwrap_or("")
                 .trim_start_matches('/')
                 .to_string();
-            // A bind/subtree mount can expose a different coordinate
-            // namespace while sharing the filesystem id. Treat each
-            // non-root mountpoint as its own conservative remote volume;
-            // `/` keeps the historical uuid form. Scanning an extra
-            // namespace is safe, whereas sharing scan roots across it can
-            // silently omit duplicates and drop rows as wrongly vanished.
-            let uuid = if mount == "/" {
-                format!("{scheme}://{host}/{id}")
-            } else {
-                format!("{scheme}://{host}/{id}@{}", encode_mount_namespace(mount))
+            // Scanning an extra namespace is safe, whereas sharing scan
+            // roots across one can silently omit duplicates and drop rows
+            // as wrongly vanished.
+            let uuid = match namespace {
+                None => format!("{scheme}://{host}/{id}"),
+                Some(ns) => format!("{scheme}://{host}/{id}@{ns}"),
             };
             (uuid, mount.clone(), prefix)
         }
@@ -1344,21 +1343,6 @@ fn remote_volume_parts(
             String::new(),
         ),
     }
-}
-
-/// Percent-encode a mountpoint for the namespace suffix of a remote volume
-/// uuid. The uuid is opaque, but keeping it ASCII makes logs and SQL easy to
-/// inspect.
-fn encode_mount_namespace(mount: &str) -> String {
-    let mut out = String::new();
-    for b in mount.bytes() {
-        if b.is_ascii_alphanumeric() || matches!(b, b'.' | b'_' | b'-') {
-            out.push(b as char);
-        } else {
-            out.push_str(&format!("%{b:02X}"));
-        }
-    }
-    out
 }
 
 /// Whether mountpoint-relative `scan_root` covers mountpoint-relative
@@ -1544,31 +1528,6 @@ fn scan_opened_remote(
     };
 
     let tx = idx.conn.unchecked_transaction().map_err(db_err)?;
-    // Mount namespaces gained their own uuid suffix after bind/subtree mounts
-    // proved that the bare filesystem id was ambiguous. Move an unmigrated
-    // location forward when its recorded mountpoint is exactly this one; an
-    // overwritten or ambiguous old row is left untouched rather than guessed.
-    if let (Some(id), Some(mount)) = (&rr.fsid, &rr.mount) {
-        if mount != "/" {
-            let legacy = format!("{scheme}://{host}/{id}");
-            if legacy != uuid {
-                let new_exists: bool = tx
-                    .query_row(
-                        "SELECT EXISTS(SELECT 1 FROM locations WHERE uuid = ?1)",
-                        [&uuid],
-                        |r| r.get(0),
-                    )
-                    .map_err(db_err)?;
-                if !new_exists {
-                    tx.execute(
-                        "UPDATE locations SET uuid = ?1                          WHERE uuid = ?2 AND host = ?3 AND root = ?4",
-                        params![uuid, legacy, format!("{scheme}://{host}"), base],
-                    )
-                    .map_err(db_err)?;
-                }
-            }
-        }
-    }
     let loc: i64 = tx
         .query_row(
             "INSERT INTO locations (uuid, host, root, online, last_seen, cow, transport) \

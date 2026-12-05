@@ -683,7 +683,8 @@ if stat -c %s / >/dev/null 2>&1; then echo "stat gnu"; elif stat -f %z / >/dev/n
 
 /// `$1` = root as given, `$2` = stat flavor. Prints the canonical root,
 /// then `<fs id> <fs type>` (GNU), `<device>` (BSD) or an empty line, then
-/// `mount <mountpoint>` (GNU `stat -c %m`) or `df <last line of df -P .>`.
+/// `mount <mountpoint>` (GNU `stat -c %m`) or `df <last line of df -P .>`,
+/// then a `mountinfo` sentinel and the host mount table when Linux has one.
 pub const RESOLVE_SCRIPT: &str = r#"cd -- "$1" || exit 3
 pwd -P
 case "$2" in
@@ -697,6 +698,8 @@ case "$mp" in
   /*) echo "mount $mp" ;;
   *) echo "df $(df -P . 2>/dev/null | tail -n 1)" ;;
 esac
+printf 'mountinfo\n'
+cat /proc/self/mountinfo 2>/dev/null || true
 "#;
 
 /// `$1` = stat flavor, then paths: one NUL-terminated `size mtime_s ino`
@@ -817,6 +820,10 @@ pub struct RemoteRoot {
     /// The mountpoint of the root's filesystem; `None` when the host told
     /// none, or one that is not a path prefix of `root`.
     pub mount: Option<String>,
+    /// The filesystem subtree exposed at `mount` (mountinfo field 4): `/`
+    /// for a whole filesystem, or another path for a bind/subtree mount.
+    /// `None` when the host cannot report mountinfo.
+    pub mount_root: Option<String>,
 }
 
 pub fn resolve_root(x: &dyn RemoteExec, caps: &Capabilities, path: &str) -> io::Result<RemoteRoot> {
@@ -844,9 +851,10 @@ fn resolve_root_flavor(x: &dyn RemoteExec, path: &str, flavor: &str) -> io::Resu
     // `mount ` or `df `; anything else means the root spilled over lines.
     let all: Vec<&str> = text.lines().collect();
     if out.code == 0
-        && !all
+        && (!all
             .get(2)
             .is_some_and(|l| l.starts_with("mount ") || l.starts_with("df "))
+            || all.get(3) != Some(&"mountinfo"))
     {
         return Err(io::Error::new(
             io::ErrorKind::InvalidData,
@@ -888,12 +896,53 @@ fn resolve_root_flavor(x: &dyn RemoteExec, path: &str, flavor: &str) -> io::Resu
             _ => None,
         })
         .filter(|m| is_under(&root, m));
+    // The fourth output line is the sentinel; everything after it is
+    // mountinfo (its paths are octal-escaped, never raw newlines).
+    let info_start = text
+        .find("\nmountinfo\n")
+        .map(|i| i + "\nmountinfo\n".len());
+    let mount_root = info_start.and_then(|start| {
+        mount
+            .as_deref()
+            .and_then(|m| crate::mountinfo::root_at(&text[start..], m))
+    });
     Ok(RemoteRoot {
         root,
         fsid,
         fstype,
         mount,
+        mount_root,
     })
+}
+
+/// Percent-encode a namespace path for the suffix of a remote volume uuid.
+/// The uuid is opaque, but keeping it ASCII makes logs and SQL easy to
+/// inspect.
+pub(crate) fn encode_mount_namespace(path: &str) -> String {
+    let mut out = String::new();
+    for b in path.bytes() {
+        if b.is_ascii_alphanumeric() || matches!(b, b'.' | b'_' | b'-') {
+            out.push(b as char);
+        } else {
+            out.push_str(&format!("%{b:02X}"));
+        }
+    }
+    out
+}
+
+/// The filesystem id and path namespace a resolved root belongs to. `None`
+/// means the host gave no usable fsid/mountpoint pair. Inside the option,
+/// `None` is the historical whole-filesystem namespace; `Some` is the
+/// opaque suffix of a bind/subtree or conservative unknown namespace.
+pub(crate) fn filesystem_namespace(rr: &RemoteRoot) -> Option<(&str, Option<String>)> {
+    let (id, mount) = (rr.fsid.as_deref()?, rr.mount.as_deref()?);
+    let namespace = match rr.mount_root.as_deref() {
+        Some("/") => None,
+        Some(root) => Some(format!("root:{}", encode_mount_namespace(root))),
+        None if mount == "/" => None,
+        None => Some(format!("mount:{}", encode_mount_namespace(mount))),
+    };
+    Some((id, namespace))
 }
 
 /// Whether `path` is `mount` or below it (whole path components).
@@ -1247,10 +1296,43 @@ pub fn remote_online(x: &dyn RemoteExec, root: &str) -> bool {
     shell_safe(root) && run(x, &["test", "-d", root]).is_ok_and(|o| o.code == 0)
 }
 
-/// [`remote_online`] over the real transport, for a `host` column
+/// Whether the remote location row is reachable now *as the same
+/// filesystem namespace*. A bare `test -d` is not enough for a bind mount:
+/// after a rebind the same path exists but exposes another subtree.
+pub fn remote_location_online(x: &dyn RemoteExec, host: &str, root: &str, uuid: &str) -> bool {
+    if !remote_online(x, root) {
+        return false;
+    }
+    let prefix = format!("{host}/");
+    if !uuid.starts_with(&prefix) {
+        // `host:<folder>` fallback locations have no filesystem identity to
+        // compare; reachability of the folder is all they ever meant.
+        return true;
+    }
+    let expected = &uuid[prefix.len()..];
+    if expected.is_empty() || expected.contains('/') {
+        return false;
+    }
+    let Ok((_, Ok(caps))) = probe_host(x) else {
+        return false;
+    };
+    let Ok(rr) = resolve_root(x, &caps, root) else {
+        return false;
+    };
+    let Some((id, namespace)) = filesystem_namespace(&rr) else {
+        return false;
+    };
+    let actual = match namespace {
+        None => id.to_string(),
+        Some(ns) => format!("{id}@{ns}"),
+    };
+    actual == expected
+}
+
+/// [`remote_location_online`] over the real transport, for a `host` column
 /// (`ssh://h` or `adb://serial`). Kept under the historical name because
 /// the index probe is generic over remote schemes.
-pub fn ssh_online(host: &str, root: &str) -> bool {
+pub fn ssh_online(host: &str, root: &str, uuid: &str) -> bool {
     let Some((scheme, h)) = host.split_once("://") else {
         return false;
     };
@@ -1265,7 +1347,7 @@ pub fn ssh_online(host: &str, root: &str) -> bool {
         }
         _ => return false,
     };
-    remote_online(&x, root)
+    remote_location_online(&x, host, root, uuid)
 }
 
 // ---- the agent tier (M5) ---------------------------------------------
@@ -1720,6 +1802,10 @@ impl AgentExec<'_> {
                 fsid: fsid.map(str::to_string),
                 fstype: None,
                 mount: mount.map(str::to_string),
+                mount_root: fs["mount_root"]
+                    .as_str()
+                    .filter(|r| r.starts_with('/'))
+                    .map(str::to_string),
                 root,
             },
             cow: fs["cow"] == true,

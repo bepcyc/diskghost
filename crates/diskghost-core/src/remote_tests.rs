@@ -949,11 +949,31 @@ fn a_remote_location_is_its_own_device_per_filesystem() {
     assert_eq!(filesystem_of("ssh://dg-test/a1b2"), "ssh://dg-test/a1b2");
     assert_eq!(filesystem_of("ssh://dg-test/dev66"), "ssh://dg-test/dev66");
     assert_eq!(
+        filesystem_of("ssh://dg-test/a1b2@root:%2Falpha"),
+        "ssh://dg-test/a1b2"
+    );
+    assert_eq!(
+        filesystem_of("adb://serial/a1b2@mount:%2Falpha"),
+        "adb://serial/a1b2"
+    );
+    assert_eq!(
         filesystem_of("ssh://dg-test:/storage"),
         "ssh://dg-test:/storage"
     );
     assert_eq!(filesystem_of("ssh://dg-test:/a:b"), "ssh://dg-test:/a:b");
     assert_ne!(filesystem_of("ssh://a/1"), filesystem_of("ssh://b/1"));
+    assert_eq!(
+        filesystem_of("ssh://user@dg-test/a1b2@root:%2Falpha"),
+        "ssh://user@dg-test/a1b2"
+    );
+    assert_eq!(
+        filesystem_of("adb://192.0.2.1:5555/a1b2@mount:%2Falpha"),
+        "adb://192.0.2.1:5555/a1b2"
+    );
+    assert_eq!(
+        filesystem_of("ssh://dg-test:/storage/a@root:b"),
+        "ssh://dg-test:/storage/a@root:b"
+    );
 }
 
 fn scan_roots_of(e: &Estate, uuid: &str) -> Vec<String> {
@@ -979,14 +999,14 @@ fn location_count(e: &Estate) -> i64 {
 }
 
 #[test]
-fn two_folders_below_one_mountpoint_share_one_conservative_remote_volume() {
+fn two_folders_of_one_remote_filesystem_share_one_location_like_a_volume() {
     let e = Estate::new("remote-two-folders");
     let h = FakeHost::linux().with_mount(Some("/storage"));
     h.put("/storage/a/x", &content(1), T0);
     h.put("/storage/b/y", &content(1), T0);
     let sa = e.add_remote("ssh://dg-test//storage/a", &h).unwrap();
     let sb = e.add_remote("ssh://dg-test//storage/b", &h).unwrap();
-    let uuid = "ssh://dg-test/a1b2c3d4@%2Fstorage";
+    let uuid = "ssh://dg-test/a1b2c3d4";
     assert_eq!((sa.uuid.as_str(), sb.uuid.as_str()), (uuid, uuid));
     assert_eq!(sb.root, PathBuf::from("/storage"));
     assert_eq!(location_count(&e), 1);
@@ -1032,7 +1052,7 @@ fn unless_covered_respects_a_nested_remote_mount_and_exact_offline_roots() {
     // `/dev` is one filesystem. Its `find -xdev` scan cannot enter the
     // tmpfs mounted at `/dev/shm`, however closely the paths nest.
     let outer = e.add_remote("ssh://dg-test//dev/parent", &h).unwrap();
-    let dev_uuid = "ssh://dg-test/a1b2c3d4@%2Fdev";
+    let dev_uuid = "ssh://dg-test/a1b2c3d4";
     assert_eq!(outer.uuid, dev_uuid);
     assert_eq!(scan_roots_of(&e, dev_uuid), ["parent"]);
     assert_eq!(
@@ -1095,7 +1115,7 @@ fn unless_covered_respects_a_nested_remote_mount_and_exact_offline_roots() {
         &Progress::default(),
     )
     .unwrap();
-    let nested_uuid = "ssh://dg-test/beefc0de@%2Fdev%2Fshm";
+    let nested_uuid = "ssh://dg-test/beefc0de";
     match first {
         crate::index::RemoteIndexOutcome::Indexed(scan) => {
             assert_eq!(scan.uuid, nested_uuid);
@@ -1231,12 +1251,12 @@ fn a_tiny_remote_scan_in_a_large_location_does_not_scan_the_backlog() {
 }
 
 #[test]
-fn a_gnu_host_uuid_names_the_mountpoint_namespace_conservatively() {
+fn a_gnu_host_uuid_is_exactly_host_and_filesystem_id() {
     let e = Estate::new("remote-uuid-gnu");
     let h = FakeHost::linux().with_mount(Some("/storage"));
     h.put("/storage/f.bin", b"f", T0);
     let s = e.add_remote(URL, &h).unwrap();
-    let uuid = "ssh://dg-test/a1b2c3d4@%2Fstorage";
+    let uuid = "ssh://dg-test/a1b2c3d4";
     assert_eq!(s.uuid, uuid);
     assert_eq!(scan_roots_of(&e, uuid), [""]);
     assert_eq!(remote_rows(&e, uuid)[0].0, "f.bin");
@@ -1250,11 +1270,11 @@ fn the_same_filesystem_id_at_another_mountpoint_is_not_coverage() {
     // would compare paths in two different coordinate namespaces.
     let h = FakeHost::linux()
         .with_mount(Some("/full"))
-        .with_nested_mount_same_fsid_for_test("/home");
+        .with_nested_mount_same_fsid_for_test("/home", "/subhome");
     h.put("/home/u/shared.bin", &content(1), T0);
     h.put("/full/other/shared.bin", &content(1), T0);
     let first = e.add_remote("ssh://dg-test//home/u", &h).unwrap();
-    assert_eq!(first.uuid, "ssh://dg-test/a1b2c3d4@%2Fhome");
+    assert_eq!(first.uuid, "ssh://dg-test/a1b2c3d4@root:%2Fsubhome");
     let outcome = crate::index::remote_scan_unless_covered_with(
         &e.idx,
         "ssh://dg-test//full/other",
@@ -1266,7 +1286,7 @@ fn the_same_filesystem_id_at_another_mountpoint_is_not_coverage() {
     .unwrap();
     match outcome {
         crate::index::RemoteIndexOutcome::Indexed(scan) => {
-            assert_eq!(scan.uuid, "ssh://dg-test/a1b2c3d4@%2Ffull")
+            assert_eq!(scan.uuid, "ssh://dg-test/a1b2c3d4")
         }
         crate::index::RemoteIndexOutcome::AlreadyCovered { uuid } => {
             panic!("another mount namespace was wrongly covered by {uuid}")
@@ -1276,9 +1296,110 @@ fn the_same_filesystem_id_at_another_mountpoint_is_not_coverage() {
 }
 
 #[test]
-fn a_legacy_fsid_location_migrates_to_its_mountpoint_namespace() {
-    let e = Estate::new("remote-uuid-migration");
-    let h = FakeHost::linux().with_mount(Some("/storage"));
+fn a_rebind_of_the_same_mountpoint_to_another_subtree_is_not_coverage() {
+    let e = Estate::new("remote-rebind-namespace");
+    let h = FakeHost::linux()
+        .with_mount(Some("/"))
+        .with_nested_mount_same_fsid_for_test("/mnt", "/alpha");
+    h.put("/mnt/alpha.bin", &content(1), T0);
+    let first = e.add_remote("ssh://dg-test//mnt", &h).unwrap();
+    assert_eq!(first.uuid, "ssh://dg-test/a1b2c3d4@root:%2Falpha");
+
+    // The mountpoint and fsid stay exactly the same, but the exposed
+    // subtree changes. Treating the old scan as coverage would omit the new
+    // namespace entirely.
+    h.remove("/mnt/alpha.bin");
+    h.put("/mnt/beta.bin", &content(2), T0);
+    h.rebind_same_fsid_mount_for_test("/mnt", "/beta");
+    let finds_before = h.count(|c| c.first().map(String::as_str) == Some("find"));
+    let outcome = crate::index::remote_scan_unless_covered_with(
+        &e.idx,
+        "ssh://dg-test//mnt",
+        &h,
+        AgentMode::Never,
+        None,
+        &Progress::default(),
+    )
+    .unwrap();
+    match outcome {
+        crate::index::RemoteIndexOutcome::Indexed(scan) => {
+            assert_eq!(scan.uuid, "ssh://dg-test/a1b2c3d4@root:%2Fbeta")
+        }
+        crate::index::RemoteIndexOutcome::AlreadyCovered { uuid } => {
+            panic!("a rebound subtree was wrongly covered by {uuid}")
+        }
+    }
+    assert_eq!(
+        h.count(|c| c.first().map(String::as_str) == Some("find")),
+        finds_before + 1
+    );
+    assert_eq!(location_count(&e), 2);
+}
+
+#[test]
+fn remote_availability_knows_which_subtree_a_mountpoint_exposes_now() {
+    let h = FakeHost::linux()
+        .with_mount(Some("/"))
+        .with_nested_mount_same_fsid_for_test("/mnt", "/alpha");
+    h.put("/mnt/f.bin", b"f", T0);
+    let host = "ssh://dg-test";
+    let alpha = "ssh://dg-test/a1b2c3d4@root:%2Falpha";
+    let beta = "ssh://dg-test/a1b2c3d4@root:%2Fbeta";
+    assert!(remote_location_online(&h, host, "/mnt", alpha));
+    assert!(!remote_location_online(&h, host, "/mnt", beta));
+
+    h.rebind_same_fsid_mount_for_test("/mnt", "/beta");
+    assert!(!remote_location_online(&h, host, "/mnt", alpha));
+    assert!(remote_location_online(&h, host, "/mnt", beta));
+    // A fallback uuid carries no filesystem identity; it keeps its old
+    // reachability-only meaning rather than inventing one.
+    assert!(remote_location_online(
+        &h,
+        host,
+        "/mnt",
+        "ssh://dg-test:/mnt"
+    ));
+}
+
+#[test]
+fn the_same_remote_inode_is_one_physical_copy_across_subtree_namespaces() {
+    let e = Estate::new("remote-bind-inode");
+    let h = FakeHost::linux()
+        .with_mount(Some("/"))
+        .with_nested_mount_same_fsid_for_test("/a", "/alpha")
+        .with_nested_mount_same_fsid_for_test("/b", "/beta");
+    // A hardlink inside one filesystem can be visible through two different
+    // bind subtrees. The path namespaces differ, but the inode is still one
+    // physical copy.
+    h.put_ino("/a/x.bin", &content(1), T0, 4242);
+    h.put_ino("/b/y.bin", &content(1), T0, 4242);
+    h.put_ino("/c/z.bin", &content(1), T0, 5252);
+    let a = e.add_remote("ssh://dg-test//a", &h).unwrap();
+    let b = e.add_remote("ssh://dg-test//b", &h).unwrap();
+    let c = e.add_remote("ssh://dg-test//c", &h).unwrap();
+    assert_eq!(a.uuid, "ssh://dg-test/a1b2c3d4@root:%2Falpha");
+    assert_eq!(b.uuid, "ssh://dg-test/a1b2c3d4@root:%2Fbeta");
+    assert_eq!(c.uuid, "ssh://dg-test/a1b2c3d4");
+
+    let r = e.report(&Estate::opts());
+    assert_eq!(r.groups.len(), 1, "{:#?}", r.groups);
+    assert_eq!(r.groups[0].unique_copies, 2, "{:#?}", r.groups[0]);
+    assert!(
+        r.groups[0]
+            .copies
+            .iter()
+            .any(|copy| copy.shared_inodes.len() == 1),
+        "{:#?}",
+        r.groups[0].copies
+    );
+}
+
+#[test]
+fn a_legacy_fsid_location_is_not_guessed_into_a_subtree_namespace() {
+    let e = Estate::new("remote-uuid-legacy-subtree");
+    let h = FakeHost::linux()
+        .with_mount(Some("/"))
+        .with_nested_mount_same_fsid_for_test("/storage", "/substorage");
     h.put("/storage/f.bin", b"f", T0);
     e.idx
         .conn
@@ -1288,9 +1409,12 @@ fn a_legacy_fsid_location_migrates_to_its_mountpoint_namespace() {
         )
         .unwrap();
     let s = e.add_remote(URL, &h).unwrap();
-    let uuid = "ssh://dg-test/a1b2c3d4@%2Fstorage";
+    let uuid = "ssh://dg-test/a1b2c3d4@root:%2Fsubstorage";
     assert_eq!(s.uuid, uuid);
     assert_eq!(scan_roots_of(&e, uuid), [""]);
+    // Rows written before mountinfo roots were part of the identity cannot
+    // prove which subtree they describe. They are left where they are rather
+    // than relabelled into a namespace they may not belong to.
     let legacy_exists: i64 = e
         .idx
         .conn
@@ -1300,7 +1424,7 @@ fn a_legacy_fsid_location_migrates_to_its_mountpoint_namespace() {
             |r| r.get(0),
         )
         .unwrap();
-    assert_eq!(legacy_exists, 0);
+    assert_eq!(legacy_exists, 1);
 }
 
 #[test]

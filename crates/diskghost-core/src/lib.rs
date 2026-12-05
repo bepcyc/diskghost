@@ -32,6 +32,7 @@ mod index_report;
 pub mod jobs;
 #[cfg(windows)]
 mod mft;
+mod mountinfo;
 pub mod plan;
 pub mod policy;
 pub mod remote;
