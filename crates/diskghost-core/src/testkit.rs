@@ -495,6 +495,10 @@ pub(crate) struct FakeHost {
     pub(crate) down: AtomicBool,
     /// Exit code of `find` (non-zero: some folder could not be read).
     pub(crate) find_code: AtomicI32,
+    /// Absolute paths whose type cannot even be probed (for example behind
+    /// a parent directory without search permission). Shell evidence for
+    /// them is unknown, never absence.
+    pub(crate) unprobeable: Mutex<BTreeSet<String>>,
     pub(crate) calls: Mutex<Vec<Vec<String>>>,
     next_ino: Mutex<u64>,
     /// `uname -m`; `None`: the probe prints no `arch` line (so the agent
@@ -538,6 +542,7 @@ impl FakeHost {
             dirs: Mutex::new(["/".to_string(), "/home".into(), "/home/u".into()].into()),
             down: AtomicBool::new(false),
             find_code: AtomicI32::new(0),
+            unprobeable: Mutex::new(BTreeSet::new()),
             calls: Mutex::new(Vec::new()),
             next_ino: Mutex::new(1000),
             arch: None,
@@ -686,6 +691,12 @@ impl FakeHost {
                 unreadable: false,
             },
         );
+    }
+
+    /// Make shell stat/type probing fail for `abs` without removing the
+    /// fixture occupant, modelling a parent that cannot be searched.
+    pub(crate) fn set_unprobeable(&self, abs: &str) {
+        self.unprobeable.lock().unwrap().insert(abs.to_string());
     }
 
     pub(crate) fn remove(&self, abs: &str) {
@@ -977,8 +988,19 @@ impl RemoteExec for FakeHost {
                 let files = self.files.lock().unwrap();
                 let mut o = Vec::new();
                 for p in paths {
+                    if self.unprobeable.lock().unwrap().contains(*p) {
+                        o.push(0);
+                        continue;
+                    }
                     if let Some(f) = files.get(*p) {
-                        if *flavor == self.stat && self.stat != "none" {
+                        if *flavor == "find" && self.printf {
+                            let (secs, ns) =
+                                (f.mtime_ns / 1_000_000_000, f.mtime_ns % 1_000_000_000);
+                            o.extend(
+                                format!("{} {secs}.{ns:09}0 0 {} 1", f.content.len(), f.ino)
+                                    .as_bytes(),
+                            );
+                        } else if *flavor == self.stat && self.stat != "none" {
                             o.extend(
                                 format!(
                                     "{} {} {} {} 1",
@@ -1113,6 +1135,7 @@ impl RemoteExec for FakeHost {
                                     "dir": false,
                                     "file": true,
                                     "err": null,
+                                    "kind": "present",
                                 }})
                                 .to_string();
                             } else if self.dirs.lock().unwrap().contains(&path) {
@@ -1126,6 +1149,7 @@ impl RemoteExec for FakeHost {
                                     "dir": true,
                                     "file": false,
                                     "err": null,
+                                    "kind": "present",
                                 }})
                                 .to_string();
                             } else {
@@ -1137,6 +1161,7 @@ impl RemoteExec for FakeHost {
                                     "i": null,
                                     "dir": null,
                                     "err": "no such file",
+                                    "kind": "missing",
                                 }})
                                 .to_string();
                             }

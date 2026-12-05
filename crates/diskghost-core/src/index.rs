@@ -1439,7 +1439,7 @@ fn location_has_unknown_coordinates(conn: &Connection, loc: i64) -> io::Result<b
     Ok(unknown_root || unknown_file)
 }
 
-/// The evidence a scan root gives about rows written before mountinfo-aware
+/// The evidence live metadata gives about a row written before mountinfo-aware
 /// remote resolution.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum CoordinateEvidence {
@@ -1447,27 +1447,21 @@ enum CoordinateEvidence {
     Correct,
     /// Live metadata matches the false btrfs-boundary interpretation.
     Legacy,
-    /// Neither interpretation is proven. Index-cache rows may be discarded,
-    /// never guessed, because a wrong guess becomes phantom duplicate evidence.
+    /// Neither interpretation is proven. The row must stay unknown and inert:
+    /// scan generations and scan-root text can explain a row, but they cannot
+    /// prove that the file is still present at either coordinate today.
     Unproven,
 }
 
 #[derive(Debug)]
-struct ScanRootCoordinateRepair {
-    path: String,
-    evidence: CoordinateEvidence,
-}
-
-#[derive(Debug)]
 struct FileCoordinateRepair {
-    path: String,
+    sample: CoordinateSample,
     evidence: CoordinateEvidence,
 }
 
 #[derive(Debug)]
 struct CoordinateRepairPlan {
     prefix: String,
-    roots: Vec<ScanRootCoordinateRepair>,
     files: Vec<FileCoordinateRepair>,
 }
 
@@ -1477,22 +1471,17 @@ struct CoordinateSample {
     size: i64,
     mtime_ns: i64,
     ino: i64,
-    /// The scan generation that last saw this row. A generation is global and
-    /// unique to one scan, and one scan writes one coordinate system; unlike a
-    /// scan root's text, this is real row-to-scan provenance already present
-    /// in the pre-mountinfo schema.
-    seen: i64,
 }
 
 /// Every unknown-generation file row of a location. Rows are the exact
 /// provenance evidence left by a pre-mountinfo database: their recorded size,
-/// mtime, inode and scan generation can be compared with live coordinate
-/// interpretations. Device numbers are deliberately absent: they are not
-/// stable across mounts and prove nothing here.
+/// mtime and inode can be compared with live coordinate interpretations.
+/// Device numbers are deliberately absent: they are not stable across mounts
+/// and prove nothing here.
 fn unknown_coordinate_files(conn: &Connection, loc: i64) -> io::Result<Vec<CoordinateSample>> {
     let mut st = conn
         .prepare_cached(
-            "SELECT path, size, mtime_ns, ino, seen FROM files \
+            "SELECT path, size, mtime_ns, ino FROM files \
              WHERE location_id = ?1 AND coordinate_version = 0 ORDER BY path",
         )
         .map_err(db_err)?;
@@ -1503,7 +1492,6 @@ fn unknown_coordinate_files(conn: &Connection, loc: i64) -> io::Result<Vec<Coord
                 size: r.get(1)?,
                 mtime_ns: r.get(2)?,
                 ino: r.get(3)?,
-                seen: r.get(4)?,
             })
         })
         .map_err(db_err)?;
@@ -1514,24 +1502,20 @@ fn recorded_mtime_ns(sample: &CoordinateSample) -> u64 {
     sample.mtime_ns.max(0) as u64
 }
 
-/// Whether live remote metadata is the same file state an old index row
-/// recorded. Inode zero is no identity at all and never counts as proof.
-/// Agent nanoseconds are compared exactly; the portable shell fallback can
-/// only prove equality at its own whole-second precision.
+/// Whether live remote metadata is exactly the same file state an old index
+/// row recorded. Inode zero is no identity at all and never counts as proof.
+/// The mtime must be exact nanoseconds too: whole-second shell stat evidence
+/// cannot distinguish a same-second rewrite and is therefore not positive
+/// coordinate proof, even when size and inode match.
 fn coordinate_stat_evidence(sample: &CoordinateSample, st: crate::remote::RemotePathStat) -> bool {
-    let recorded = recorded_mtime_ns(sample);
-    let same_mtime = if st.mtime_exact {
-        st.mtime_ns == recorded
-    } else {
-        st.mtime_ns / 1_000_000_000 == recorded / 1_000_000_000
-    };
     sample.ino != 0
         && sample.size >= 0
         && st.metadata_valid
         && st.is_file
+        && st.mtime_exact
         && st.size == sample.size as u64
         && st.ino == sample.ino as u64
-        && same_mtime
+        && st.mtime_ns == recorded_mtime_ns(sample)
 }
 
 /// The same evidence from a file of the just-finished listing. The listing
@@ -1565,12 +1549,13 @@ fn transformed_coordinate(prefix: &str, path: &str) -> String {
 /// SQLite write transaction begins. Rows are never rewritten merely because
 /// their text is outside or inside a prefix: correct mount-relative rows may
 /// legitimately lie outside the boundary, and legacy rows may lexically
-/// collide with it. Exact live metadata classifies each file first. Rows that
-/// exact evidence cannot classify may inherit only a legacy scan generation
-/// proven by exact rows with the same `seen` generation, and only when no file
-/// exists at either live interpretation. Scan-root text and directory existence
-/// alone prove nothing; uncertain scan roots are dropped rather than trusted as
-/// coverage.
+/// collide with it. Only exact live metadata classifies a file. Scan
+/// generations, scan-root text, absence and stat failure never do: they cannot
+/// prove the file's current state, and promoting them would create confirmed
+/// phantom duplicate evidence. Unproven rows are therefore left at
+/// `coordinate_version = 0` as inert historical evidence for a later exact
+/// measurement; unknown scan roots are dropped because coverage without
+/// coordinate proof can suppress the scan that would provide that measurement.
 fn prepare_remote_coordinate_repair(
     conn: &Connection,
     opened: &crate::remote::Opened<'_>,
@@ -1585,21 +1570,16 @@ fn prepare_remote_coordinate_repair(
     if !location_has_unknown_coordinates(conn, loc)? {
         return Ok(None);
     }
-    let roots: Vec<String> = scan_root_rows(conn, loc)?
-        .into_iter()
-        .filter_map(|(path, version)| (version == 0).then_some(path))
-        .collect();
     let samples = unknown_coordinate_files(conn, loc)?;
     let listed: std::collections::HashMap<&str, &crate::remote::RemoteFile> =
         listing.iter().map(|f| (f.path.as_str(), f)).collect();
 
     // Exact positive listing evidence needs no network probe. Every other row
     // is probed under both interpretations; alignment of the answer is
-    // positional, and shell-unsafe or unreadable candidates initially yield
-    // no proof. Scan-generation provenance below can still classify a legacy
-    // row: `chmod 000` makes a real file indistinguishable from a missing one.
+    // positional, and shell-unsafe or unreadable candidates yield no proof.
+    // There is deliberately no second-chance inheritance after these probes:
+    // unknown means unknown, not legacy.
     let mut files = Vec::with_capacity(samples.len());
-    let mut presence = Vec::with_capacity(samples.len());
     let mut probe_paths = Vec::new();
     let mut probe_refs = Vec::new();
     for sample in &samples {
@@ -1614,13 +1594,9 @@ fn prepare_remote_coordinate_repair(
         let evidence = coordinate_evidence(correct_listed, legacy_listed);
         let file_index = files.len();
         files.push(FileCoordinateRepair {
-            path: sample.path.clone(),
+            sample: sample.clone(),
             evidence,
         });
-        presence.push((
-            listed.contains_key(correct_coordinate),
-            listed.contains_key(legacy_coordinate.as_str()),
-        ));
         if evidence == CoordinateEvidence::Unproven {
             let correct_index = probe_paths.len();
             probe_paths.push(crate::remote::join_remote(new_root, &sample.path));
@@ -1635,234 +1611,172 @@ fn prepare_remote_coordinate_repair(
         opened.stat_paths(&probe_paths)?
     };
     for (file_index, sample, correct_index, legacy_index) in probe_refs {
-        let correct = stats
-            .get(correct_index)
-            .and_then(|st| *st)
-            .is_some_and(|st| coordinate_stat_evidence(&sample, st));
-        let legacy = stats
-            .get(legacy_index)
-            .and_then(|st| *st)
-            .is_some_and(|st| coordinate_stat_evidence(&sample, st));
-        if stats.get(correct_index).and_then(|st| *st).is_some() {
-            presence[file_index].0 = true;
-        }
-        if stats.get(legacy_index).and_then(|st| *st).is_some() {
-            presence[file_index].1 = true;
-        }
+        let correct = matches!(
+            stats.get(correct_index),
+            Some(crate::remote::RemotePathEvidence::Occupied(st))
+                if coordinate_stat_evidence(&sample, *st)
+        );
+        let legacy = matches!(
+            stats.get(legacy_index),
+            Some(crate::remote::RemotePathEvidence::Occupied(st))
+                if coordinate_stat_evidence(&sample, *st)
+        );
         files[file_index].evidence = coordinate_evidence(correct, legacy);
     }
 
-    // `seen` is the scan generation that last saw each row. It is global and
-    // unique to one scan, and one scan writes one coordinate system. That is
-    // the real schema provenance a scan root lacks. Exact legacy evidence in
-    // a generation proves that generation's false-boundary coordinate system;
-    // an unstatable row of the same generation may then be moved with it.
-    // Correct generations are deliberately not inherited: an unreadable correct
-    // row is unavailable now and can be rediscovered by a later scan, whereas
-    // marking it current in place would create immediately consumable phantom
-    // evidence if the generation evidence was inconsistent.
-    let mut generation_counts: std::collections::HashMap<i64, (usize, usize)> =
-        std::collections::HashMap::new();
-    for (sample, file) in samples.iter().zip(&files) {
-        let counts = generation_counts.entry(sample.seen).or_default();
-        match file.evidence {
-            CoordinateEvidence::Correct => counts.0 += 1,
-            CoordinateEvidence::Legacy => counts.1 += 1,
-            CoordinateEvidence::Unproven => {}
-        }
-    }
-    let generation_is_legacy = |seen: i64| {
-        generation_counts
-            .get(&seen)
-            .is_some_and(|(correct, legacy)| *legacy > 0 && *correct == 0)
-    };
-    for ((sample, file), (correct_exists, legacy_exists)) in samples
-        .iter()
-        .zip(files.iter_mut())
-        .zip(presence.iter().copied())
-    {
-        // A file that exists at either interpretation but does not match the
-        // recorded metadata is changed or unrelated, not merely unmeasurable.
-        // Scan-generation inheritance may rescue only a row absent (or
-        // unreadable) at both interpretations; otherwise stale digest evidence
-        // would be moved onto a different file state.
-        if file.evidence == CoordinateEvidence::Unproven
-            && !correct_exists
-            && !legacy_exists
-            && generation_is_legacy(sample.seen)
-        {
-            file.evidence = CoordinateEvidence::Legacy;
-        }
-    }
-
-    // Unknown scan roots are coverage records, not file evidence. Preserve one
-    // only when every row lexically closest to it belongs to a single scan
-    // generation and exact evidence proves that generation legacy. Multiple
-    // generations, correct generations, empty roots and mixed evidence are all
-    // unproven: dropping such a root costs a rescan, while keeping it could
-    // skip the scan that corrects the index. Correct unknown roots are dropped
-    // for the same reason; the current scan writes current-generation coverage.
-    let nearest_roots: Vec<Option<usize>> = files
-        .iter()
-        .map(|file| {
-            let mut nearest = None;
-            for (index, root) in roots.iter().enumerate() {
-                if scan_root_covers(root, &file.path)
-                    && nearest.is_none_or(|best: usize| root.len() > roots[best].len())
-                {
-                    nearest = Some(index);
-                }
-            }
-            nearest
-        })
-        .collect();
-    let mut root_generations: Vec<std::collections::HashSet<i64>> = roots
-        .iter()
-        .map(|_| std::collections::HashSet::new())
-        .collect();
-    for (sample, nearest) in samples.iter().zip(&nearest_roots) {
-        if let Some(root_index) = nearest {
-            root_generations[*root_index].insert(sample.seen);
-        }
-    }
-    let root_repairs = roots
-        .iter()
-        .enumerate()
-        .map(|(index, root)| {
-            let generations = &root_generations[index];
-            let evidence = if generations.len() == 1
-                && generations
-                    .iter()
-                    .next()
-                    .is_some_and(|seen| generation_is_legacy(*seen))
-            {
-                CoordinateEvidence::Legacy
-            } else {
-                CoordinateEvidence::Unproven
-            };
-            ScanRootCoordinateRepair {
-                path: root.clone(),
-                evidence,
-            }
-        })
-        .collect();
-
-    Ok(Some(CoordinateRepairPlan {
-        prefix,
-        roots: root_repairs,
-        files,
-    }))
+    Ok(Some(CoordinateRepairPlan { prefix, files }))
 }
 
 /// Apply a prepared coordinate repair atomically with the scan that proved
-/// the boundary. File rows carry the exact or inherited scan-root evidence
-/// prepared above: unproven rows are deleted first, correct rows are marked in
-/// place, and proved legacy rows are moved under the boundary prefix.
-/// Digest-bearing conflicts are merged exactly as before when size, mtime and
-/// nonzero inode prove that both rows describe the same file state. Rows left
-/// unknown afterwards are index debris and are removed rather than trusted as
-/// available evidence.
+/// the boundary. Correct rows are marked in place. Proven legacy rows are
+/// moved explicitly: the occupant of their corrected path is inspected and
+/// either proven to be the same file state (then digest evidence is merged)
+/// or removed as stale collision debris before the move. Unproven rows are
+/// not mass-deleted; unless they block a proven move they stay unknown and
+/// inert, so an incomplete scan does not discard digest evidence it could not
+/// re-read and a missing/unreadable file is never promoted to confirmed
+/// evidence. Unknown scan roots are dropped rather than inferred; the scan
+/// that is already running writes its own current-generation coverage.
 fn apply_remote_coordinate_repair(
     tx: &rusqlite::Transaction<'_>,
     loc: i64,
     plan: &CoordinateRepairPlan,
 ) -> io::Result<()> {
+    let evidence_by_path: std::collections::HashMap<&str, CoordinateEvidence> = plan
+        .files
+        .iter()
+        .map(|r| (r.sample.path.as_str(), r.evidence))
+        .collect();
     {
-        let mut delete = tx
-            .prepare_cached(
-                "DELETE FROM files \
-                 WHERE location_id = ?1 AND path = ?2 AND coordinate_version = 0",
-            )
-            .map_err(db_err)?;
         let mut correct = tx
             .prepare_cached(
                 "UPDATE files SET coordinate_version = ?3 \
                  WHERE location_id = ?1 AND path = ?2 AND coordinate_version = 0",
             )
             .map_err(db_err)?;
-        let mut legacy = tx
-            .prepare_cached(
-                "UPDATE OR IGNORE files SET path = ?3, coordinate_version = ?4 \
-                 WHERE location_id = ?1 AND path = ?2 AND coordinate_version = 0",
-            )
-            .map_err(db_err)?;
-        // Deletion really is the first phase: OR IGNORE cannot move a proved
-        // legacy row while unproven debris still occupies its corrected path,
-        // and the row must not be left to the final unknown-row cleanup merely
-        // because path ordering processed the legacy row first.
-        for repair in plan
-            .files
-            .iter()
-            .filter(|r| r.evidence == CoordinateEvidence::Unproven)
-        {
-            delete.execute(params![loc, repair.path]).map_err(db_err)?;
-        }
         for repair in plan
             .files
             .iter()
             .filter(|r| r.evidence == CoordinateEvidence::Correct)
         {
             correct
-                .execute(params![loc, repair.path, COORDINATE_VERSION_CURRENT])
-                .map_err(db_err)?;
-        }
-        for repair in plan
-            .files
-            .iter()
-            .filter(|r| r.evidence == CoordinateEvidence::Legacy)
-        {
-            let moved = transformed_coordinate(&plan.prefix, &repair.path);
-            legacy
-                .execute(params![loc, repair.path, moved, COORDINATE_VERSION_CURRENT])
+                .execute(params![loc, repair.sample.path, COORDINATE_VERSION_CURRENT])
                 .map_err(db_err)?;
         }
     }
 
-    // A legacy row can move onto a correct row of the same physical file
-    // (the mixed databases produced by the intermediate text-only repair).
-    // Keep the correct coordinate and donate any compatible digest evidence.
-    tx.execute(
-        "UPDATE files AS keep SET \
-           sample = COALESCE(keep.sample, stale.sample), \
-           full = CASE WHEN keep.full IS NULL THEN stale.full ELSE keep.full END, \
-           algo = CASE WHEN keep.full IS NULL AND stale.full IS NOT NULL \
-                       THEN stale.algo ELSE keep.algo END, \
-           md5 = COALESCE(keep.md5, stale.md5), \
-           sha1 = COALESCE(keep.sha1, stale.sha1), \
-           ctime_ns = COALESCE(keep.ctime_ns, stale.ctime_ns) \
-         FROM files AS stale \
-         WHERE keep.location_id = ?1 \
-           AND stale.location_id = keep.location_id \
-           AND keep.path = ?2 || '/' || stale.path \
-           AND stale.coordinate_version = 0 \
-           AND stale.size = keep.size \
-           AND stale.mtime_ns = keep.mtime_ns \
-           AND stale.ino = keep.ino \
-           AND stale.ino != 0",
-        params![loc, plan.prefix],
-    )
-    .map_err(db_err)?;
-    tx.execute(
-        "DELETE FROM files WHERE location_id = ?1 AND coordinate_version = 0",
-        [loc],
-    )
-    .map_err(db_err)?;
+    let mut legacy_repairs: Vec<&FileCoordinateRepair> = plan
+        .files
+        .iter()
+        .filter(|r| r.evidence == CoordinateEvidence::Legacy)
+        .collect();
+    // A legacy transform always makes the path longer. Moving longer source
+    // paths first therefore clears chains such as `a` -> `prefix/a` before
+    // `prefix/a` -> `prefix/prefix/a`; because the transform is strictly
+    // lengthening there can be no cycle.
+    legacy_repairs.sort_by_key(|r| std::cmp::Reverse(r.sample.path.len()));
 
-    let mut final_roots: std::collections::BTreeSet<String> = scan_root_rows(tx, loc)?
+    let mut occupant_stmt = tx
+        .prepare_cached(
+            "SELECT size, mtime_ns, ino, coordinate_version FROM files \
+             WHERE location_id = ?1 AND path = ?2",
+        )
+        .map_err(db_err)?;
+    let mut merge = tx
+        .prepare_cached(
+            "UPDATE files AS keep SET \
+               coordinate_version = ?4, \
+               sample = COALESCE(keep.sample, donor.sample), \
+               full = CASE WHEN keep.full IS NULL THEN donor.full ELSE keep.full END, \
+               algo = CASE WHEN keep.full IS NULL AND donor.full IS NOT NULL \
+                           THEN donor.algo ELSE keep.algo END, \
+               md5 = COALESCE(keep.md5, donor.md5), \
+               sha1 = COALESCE(keep.sha1, donor.sha1), \
+               ctime_ns = COALESCE(keep.ctime_ns, donor.ctime_ns) \
+             FROM files AS donor \
+             WHERE keep.location_id = ?1 \
+               AND keep.path = ?2 \
+               AND donor.location_id = ?1 \
+               AND donor.path = ?3",
+        )
+        .map_err(db_err)?;
+    let mut delete_path = tx
+        .prepare_cached("DELETE FROM files WHERE location_id = ?1 AND path = ?2")
+        .map_err(db_err)?;
+    let mut delete_unknown = tx
+        .prepare_cached(
+            "DELETE FROM files \
+             WHERE location_id = ?1 AND path = ?2 AND coordinate_version = 0",
+        )
+        .map_err(db_err)?;
+    let mut move_legacy = tx
+        .prepare_cached(
+            "UPDATE files SET path = ?3, coordinate_version = ?4 \
+             WHERE location_id = ?1 AND path = ?2 AND coordinate_version = 0",
+        )
+        .map_err(db_err)?;
+
+    for repair in legacy_repairs {
+        let source = repair.sample.path.as_str();
+        let target = transformed_coordinate(&plan.prefix, source);
+        let occupant: Option<(i64, i64, i64, i64)> = occupant_stmt
+            .query_row(params![loc, target], |r| {
+                Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?))
+            })
+            .optional()
+            .map_err(db_err)?;
+        if let Some((size, mtime_ns, ino, _version)) = occupant {
+            let same_state = repair.sample.ino != 0
+                && repair.sample.size >= 0
+                && size == repair.sample.size
+                && mtime_ns == repair.sample.mtime_ns
+                && ino == repair.sample.ino;
+            if same_state {
+                // The proven donor's live metadata is metadata of this same
+                // target path. Consequently an occupant with exactly that
+                // metadata is proven too, even if the occupant itself could
+                // not be probed directly. Merge rather than duplicate it.
+                merge
+                    .execute(params![loc, target, source, COORDINATE_VERSION_CURRENT])
+                    .map_err(db_err)?;
+                delete_unknown
+                    .execute(params![loc, source])
+                    .map_err(db_err)?;
+                continue;
+            }
+
+            // A row already proven correct or legacy in this same repair is
+            // positive evidence too. If it disagrees with the donor, the file
+            // changed between probes or the evidence is inconsistent; fail
+            // closed and leave the donor unknown rather than destroying one
+            // proven row to promote another. Unproven or pre-existing current
+            // occupants have no such fresh proof: the live-proven donor wins.
+            if matches!(
+                evidence_by_path.get(target.as_str()),
+                Some(CoordinateEvidence::Correct | CoordinateEvidence::Legacy)
+            ) {
+                continue;
+            }
+            delete_path.execute(params![loc, target]).map_err(db_err)?;
+        }
+        let moved = move_legacy
+            .execute(params![loc, source, target, COORDINATE_VERSION_CURRENT])
+            .map_err(db_err)?;
+        if moved != 1 {
+            return Err(io::Error::other(format!(
+                "remote coordinate repair lost proven row {source:?}"
+            )));
+        }
+    }
+
+    // Coverage cannot be inherited from unknown-generation scan roots. Keep
+    // only roots already proven current; the scan calling this repair inserts
+    // its own root immediately after this function. Dropping the rest costs a
+    // rescan, while keeping them could suppress exactly that rescan.
+    let final_roots: std::collections::BTreeSet<String> = scan_root_rows(tx, loc)?
         .into_iter()
         .filter_map(|(path, version)| (version == COORDINATE_VERSION_CURRENT).then_some(path))
         .collect();
-    for repair in &plan.roots {
-        match repair.evidence {
-            CoordinateEvidence::Correct => {
-                final_roots.insert(repair.path.clone());
-            }
-            CoordinateEvidence::Legacy => {
-                final_roots.insert(transformed_coordinate(&plan.prefix, &repair.path));
-            }
-            CoordinateEvidence::Unproven => {}
-        }
-    }
     tx.execute(
         "DELETE FROM scan_roots WHERE location_id = ?1",
         params![loc],
@@ -1922,49 +1836,6 @@ fn remote_scan_scope_covered(conn: &Connection, uuid: &str, prefix: &str) -> io:
 /// pre-mountinfo rows may share one plain fsid.
 fn plain_remote_filesystem_namespace(rr: &crate::remote::RemoteRoot) -> bool {
     crate::remote::filesystem_namespace(rr).is_some_and(|(_, namespace)| namespace.is_none())
-}
-
-/// Whether the live filesystem proves an inner identity boundary while the
-/// location still has unknown-generation coordinates. Unknown coverage is
-/// never consumed: scanning must run so evidence-based repair classifies or
-/// removes it before a positional duplicate search uses the estate report.
-fn remote_scan_scope_needs_coordinate_repair(
-    conn: &Connection,
-    uuid: &str,
-    opened: &crate::remote::Opened<'_>,
-) -> io::Result<bool> {
-    if !plain_remote_filesystem_namespace(&opened.rr) {
-        return Ok(false);
-    }
-    let loc: Option<i64> = conn
-        .query_row("SELECT id FROM locations WHERE uuid = ?1", [uuid], |r| {
-            r.get(0)
-        })
-        .optional()
-        .map_err(db_err)?;
-    let Some(loc) = loc else {
-        return Ok(false);
-    };
-    if !location_has_unknown_coordinates(conn, loc)? {
-        return Ok(false);
-    }
-    match opened.identity_boundary()? {
-        crate::remote::IdentityBoundary::Inner(boundary) => {
-            let Some(base) = opened.rr.mount.as_deref() else {
-                return Ok(false);
-            };
-            Ok(remote_coordinate_rebase_prefix(&boundary, base)?.is_some())
-        }
-        // Equal target/mount identities are positive proof that this plain
-        // filesystem namespace has no false btrfs boundary generation.
-        crate::remote::IdentityBoundary::NoInner => Ok(false),
-        // Without boundary proof the unknown rows stay in the index as inert
-        // evidence for a later, better measurement. Every report/hash consumer
-        // filters them out, so they cannot contaminate the estate report; making
-        // them invalidate current-generation coverage forever would only cause
-        // an unbounded rescan loop without making any row more proven.
-        crate::remote::IdentityBoundary::Unknown => Ok(false),
-    }
 }
 
 /// Whether opening the transport failed before any remote command could
@@ -2044,7 +1915,6 @@ pub(crate) fn remote_scan_unless_covered_with(
                     remote_volume_parts(&shell_opened.scheme, &shell_opened.host, &shell_opened.rr);
                 if !remote_exposed_subtree_unknown(&shell_opened.rr)
                     && remote_scan_scope_covered(&idx.conn, &uuid, &prefix)?
-                    && !remote_scan_scope_needs_coordinate_repair(&idx.conn, &uuid, &shell_opened)?
                 {
                     return Ok(RemoteIndexOutcome::AlreadyCovered { uuid });
                 }
@@ -2075,7 +1945,6 @@ pub(crate) fn remote_scan_unless_covered_with(
     // conservative location.
     if !remote_exposed_subtree_unknown(&opened.rr)
         && remote_scan_scope_covered(&idx.conn, &uuid, &prefix)?
-        && !remote_scan_scope_needs_coordinate_repair(&idx.conn, &uuid, &opened)?
     {
         return Ok(RemoteIndexOutcome::AlreadyCovered { uuid });
     }
@@ -2303,7 +2172,7 @@ fn scan_opened_remote(
     }
     sum.complete = listing.complete && !progress.cancelled();
     if sum.complete {
-        sum.vanished = drop_vanished(&tx, loc, gen, &prefix, &[]).map_err(db_err)? as u64;
+        sum.vanished = drop_vanished(&tx, loc, gen, &prefix, &[], true).map_err(db_err)? as u64;
     }
     tx.commit().map_err(db_err)?;
 
@@ -2773,7 +2642,7 @@ pub(crate) fn scan_with(
     // (A delta drops what it saw removed itself; this is the walk's rule.)
     let delta = matches!(plan, ZfsPlan::Delta { .. }) || matches!(iplan, InodePlan::Delta { .. });
     if sum.complete && !delta {
-        sum.vanished = drop_vanished(&tx, loc, gen, &prefix, &bound).map_err(db_err)? as u64;
+        sum.vanished = drop_vanished(&tx, loc, gen, &prefix, &bound, false).map_err(db_err)? as u64;
     }
     // Every scan decides the next delta's start: only a complete
     // `--zfs-diff` scan that saw every file of its folder records one; any
@@ -3238,8 +3107,8 @@ fn apply_zfs_delta(
                     &mut Vec::new(),
                 )?;
                 if unreadable == before && !cx.progress.cancelled() {
-                    sum.vanished +=
-                        drop_vanished(tx, cx.loc, cx.gen, &rel, &bound).map_err(db_err)? as u64;
+                    sum.vanished += drop_vanished(tx, cx.loc, cx.gen, &rel, &bound, false)
+                        .map_err(db_err)? as u64;
                 }
                 walked.push(abs.clone());
             }
@@ -3812,8 +3681,8 @@ fn apply_inode_delta(
                     dirs_seen,
                 )?;
                 if unreadable == before {
-                    sum.vanished +=
-                        drop_vanished(tx, cx.loc, cx.gen, &rel, &bound).map_err(db_err)? as u64;
+                    sum.vanished += drop_vanished(tx, cx.loc, cx.gen, &rel, &bound, false)
+                        .map_err(db_err)? as u64;
                 }
                 mounts.extend(bound);
                 walked.push(rel);
@@ -4053,13 +3922,17 @@ fn record_inode_ref(
 
 /// Drop rows of location `loc` under `prefix` that scan generation `gen`
 /// did not see, except under `bound` (relative paths the walk listed but did
-/// not enter). Index rows only.
+/// not enter). Index rows only. Remote scans pass
+/// `preserve_unknown_coordinates`: an unknown-generation row cannot be read
+/// as a current-coordinate path at all, so its absence from this walk is not
+/// proof that the file it may describe vanished.
 fn drop_vanished(
     conn: &Connection,
     loc: i64,
     gen: i64,
     prefix: &str,
     bound: &[String],
+    preserve_unknown_coordinates: bool,
 ) -> rusqlite::Result<usize> {
     conn.execute_batch(
         "CREATE TEMP TABLE IF NOT EXISTS bound (p TEXT PRIMARY KEY); DELETE FROM temp.bound;",
@@ -4076,29 +3949,33 @@ fn drop_vanished(
     // is what keeps vanish-cleanup of five files inside a huge filesystem
     // proportional to those five files. The equality form is unnecessary:
     // the scan root itself is a directory, never a file row.
+    let keep_unknown = u8::from(preserve_unknown_coordinates);
     if prefix.is_empty() {
         // Prefix match by `substr`, not LIKE: `_` and `%` occur in file names.
         conn.execute(
             "DELETE FROM files WHERE location_id = ?1 AND seen <> ?2 \
+             AND (?3 = 0 OR coordinate_version <> 0) \
              AND NOT EXISTS (SELECT 1 FROM temp.bound b WHERE files.path = b.p \
                              OR substr(files.path, 1, length(b.p) + 1) = b.p || '/')",
-            params![loc, gen],
+            params![loc, gen, keep_unknown],
         )
     } else {
         // If this directory replaced what used to be a file, that stale row
         // is exactly `prefix`; descendants are the primary-key range below.
         let exact = conn.execute(
-            "DELETE FROM files WHERE location_id = ?1 AND seen <> ?2 AND path = ?3",
-            params![loc, gen, prefix],
+            "DELETE FROM files WHERE location_id = ?1 AND seen <> ?2 AND path = ?3 \
+             AND (?4 = 0 OR coordinate_version <> 0)",
+            params![loc, gen, prefix, keep_unknown],
         )?;
         let lower = format!("{prefix}/");
         let upper = format!("{prefix}0");
         let range = conn.execute(
             "DELETE FROM files WHERE location_id = ?1 AND seen <> ?2 \
              AND path >= ?3 AND path < ?4 \
+             AND (?5 = 0 OR coordinate_version <> 0) \
              AND NOT EXISTS (SELECT 1 FROM temp.bound b WHERE files.path = b.p \
                              OR substr(files.path, 1, length(b.p) + 1) = b.p || '/')",
-            params![loc, gen, lower, upper],
+            params![loc, gen, lower, upper, keep_unknown],
         )?;
         Ok(exact + range)
     }
@@ -4787,7 +4664,7 @@ mod tests {
                 )
                 .unwrap();
         }
-        let n = drop_vanished(&idx.conn, loc, 2, "a", &["a/m".to_string()]).unwrap();
+        let n = drop_vanished(&idx.conn, loc, 2, "a", &["a/m".to_string()], false).unwrap();
         let mut left: Vec<String> = idx
             .conn
             .prepare("SELECT path FROM files ORDER BY path")

@@ -723,12 +723,17 @@ printf 'mountinfo\0'
 cat /proc/self/mountinfo 2>/dev/null || true
 "#;
 
-/// `$1` = stat flavor, then paths: one NUL-terminated
-/// `size mtime_s dev ino type` record per path, empty when the path does not
-/// exist (or its type cannot even be probed). Type is 0 for another object,
-/// 1 for a regular file and 2 for a directory. If type probing succeeds but
-/// metadata stat fails, the metadata fields are zero; the record still proves
-/// that the path is occupied and must never be read as absence.
+/// `$1` = metadata flavor, then paths: one NUL-terminated
+/// `size mtime dev ino type` record per path, empty when no portable shell
+/// test can prove the path's state. POSIX type tests cannot distinguish a
+/// missing path from an inaccessible one, so an empty record is unknown —
+/// never positive absence. Type is 0 for another object, 1 for a regular
+/// file and 2 for a directory. If type probing succeeds but metadata stat
+/// fails, the metadata fields are zero; the record still proves that the
+/// path is occupied and must never be read as absence. Flavor `find`
+/// uses the already-probed `find -printf` dialect and its exact `%T@`
+/// fractional mtime; `gnu`/`bsd` use whole-second stat metadata for callers
+/// that only need scan-fallback metadata or a device number.
 pub const STAT_SCRIPT: &str = r#"fl=$1; shift
 for f do
   if [ -h "$f" ]; then k=0
@@ -737,7 +742,8 @@ for f do
   elif [ -e "$f" ]; then k=0
   else k=; fi
   if [ -n "$k" ]; then
-    if [ "$fl" = gnu ]; then s=$(stat -c '%s %Y %d %i' -- "$f" 2>/dev/null) || s=
+    if [ "$fl" = find ]; then s=$(find "$f" -maxdepth 0 -printf '%s %T@ 0 %i' 2>/dev/null) || s=
+    elif [ "$fl" = gnu ]; then s=$(stat -c '%s %Y %d %i' -- "$f" 2>/dev/null) || s=
     elif [ "$fl" = bsd ]; then s=$(stat -f '%z %m %d %i' -- "$f" 2>/dev/null) || s=
     else s=; fi
     if [ -n "$s" ]; then s="$s $k"; else s="0 0 0 0 $k"; fi
@@ -1221,22 +1227,29 @@ impl PrintfProgress {
     }
 }
 
-/// Metadata of absolute remote paths through the shell tier, aligned with
-/// the input. Shell-unsafe paths and paths `stat` cannot read stay `None`.
+/// Metadata/state of absolute remote paths through the shell tier, aligned
+/// with the input. Shell-unsafe paths and paths the host cannot probe stay
+/// [`RemotePathEvidence::Unknown`]. Coordinate evidence prefers `find -printf` because `%T@` keeps the exact
+/// fractional mtime; whole-second `stat` output is metadata fallback only and
+/// is never exact enough to prove a legacy coordinate row.
 fn stat_remote_paths(
     x: &dyn RemoteExec,
     caps: &Capabilities,
     paths: &[String],
-) -> io::Result<Vec<Option<RemotePathStat>>> {
+) -> io::Result<Vec<RemotePathEvidence>> {
     // Even without a usable metadata-stat dialect the shell's type tests can
     // prove occupancy. That negative evidence is mandatory: a missing file and
     // a directory occupant must never collapse into the same migration state.
-    let flavor = match caps.stat {
-        StatFlavor::Gnu => "gnu",
-        StatFlavor::Bsd => "bsd",
-        StatFlavor::None => "none",
+    let flavor = if caps.find_printf {
+        "find"
+    } else {
+        match caps.stat {
+            StatFlavor::Gnu => "gnu",
+            StatFlavor::Bsd => "bsd",
+            StatFlavor::None => "none",
+        }
     };
-    let mut out = vec![None; paths.len()];
+    let mut out = vec![RemotePathEvidence::Unknown; paths.len()];
     let mut groups: Vec<Vec<usize>> = Vec::new();
     let mut current: Vec<usize> = Vec::new();
     let mut bytes = 0usize;
@@ -1264,21 +1277,50 @@ fn stat_remote_paths(
             continue;
         }
         for (rec, &i) in recs.iter().zip(&group) {
-            let nums: Vec<u64> = std::str::from_utf8(rec)
+            let fields: Vec<&str> = std::str::from_utf8(rec)
                 .unwrap_or("")
                 .split_whitespace()
-                .filter_map(|w| w.parse().ok())
                 .collect();
-            if let [size, secs, dev, ino, kind] = nums.as_slice() {
-                out[i] = Some(RemotePathStat {
-                    size: *size,
-                    mtime_ns: secs.saturating_mul(1_000_000_000),
-                    mtime_exact: false,
-                    dev: *dev,
-                    ino: *ino,
-                    is_dir: *kind == 2,
-                    is_file: *kind == 1,
-                    metadata_valid: *ino != 0,
+            let parsed = match fields.as_slice() {
+                [size, mtime, dev, ino, kind] => {
+                    // GNU find prints `%T@` with a fractional part even when
+                    // it is zero. Treat a bare integer as unknown precision:
+                    // it may be exact, but it may also be a dialect that
+                    // truncates fractional seconds.
+                    let exact_mtime = flavor == "find" && mtime.contains('.');
+                    let mtime = if flavor == "find" {
+                        parse_mtime(mtime)
+                    } else {
+                        mtime
+                            .parse::<u64>()
+                            .ok()
+                            .map(|secs| secs.saturating_mul(1_000_000_000))
+                    };
+                    match (
+                        size.parse::<u64>(),
+                        mtime,
+                        dev.parse::<u64>(),
+                        ino.parse::<u64>(),
+                        kind.parse::<u64>(),
+                    ) {
+                        (Ok(size), Some(mtime_ns), Ok(dev), Ok(ino), Ok(kind)) => {
+                            Some((size, mtime_ns, exact_mtime, dev, ino, kind))
+                        }
+                        _ => None,
+                    }
+                }
+                _ => None,
+            };
+            if let Some((size, mtime_ns, exact_mtime, dev, ino, kind)) = parsed {
+                out[i] = RemotePathEvidence::Occupied(RemotePathStat {
+                    size,
+                    mtime_ns,
+                    mtime_exact: exact_mtime,
+                    dev,
+                    ino,
+                    is_dir: kind == 2,
+                    is_file: kind == 1,
+                    metadata_valid: ino != 0,
                 });
             }
         }
@@ -2122,9 +2164,26 @@ pub struct AgentFs {
     pub rotational: bool,
 }
 
-/// Metadata evidence for one remote path. The agent tier reports nanoseconds;
-/// the portable shell fallback knows only whole seconds, so `mtime_exact`
-/// records whether the nanosecond value is exact or merely second precision.
+/// Evidence about one remote path. The shell cannot portably distinguish
+/// ENOENT from permission failure when even the type test fails, so it fails
+/// closed with [`RemotePathEvidence::Unknown`] rather than claiming absence.
+/// The agent carries a structured error kind and can positively report
+/// `Missing`; `Unknown` is never proof of absence.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum RemotePathEvidence {
+    /// The agent proved ENOENT.
+    Missing,
+    /// Missing, unreadable, shell-unsafe or malformed evidence: no usable
+    /// state either way.
+    Unknown,
+    /// Something occupies the path. Its type and metadata are in the stat.
+    Occupied(RemotePathStat),
+}
+
+/// Metadata evidence for one remote path. The agent tier and the shell
+/// `find -printf` dialect report exact nanoseconds; whole-second `stat`
+/// fallback metadata does not, so `mtime_exact` records whether the
+/// nanosecond value is exact or merely second precision.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) struct RemotePathStat {
     pub(crate) size: u64,
@@ -2252,24 +2311,27 @@ impl AgentExec<'_> {
         })
     }
 
-    /// Metadata of each absolute path, aligned with the input; `None` is
-    /// missing, unreadable, or malformed evidence rather than a transport failure.
-    pub(crate) fn stat_paths(&self, paths: &[String]) -> io::Result<Vec<Option<RemotePathStat>>> {
+    /// Metadata/state of each absolute path, aligned with the input. A
+    /// structured agent ENOENT is the only positive absence; every other
+    /// error is unknown rather than evidence of absence.
+    pub(crate) fn stat_paths(&self, paths: &[String]) -> io::Result<Vec<RemotePathEvidence>> {
         let reqs: Vec<serde_json::Value> = paths
             .chunks(AGENT_HASH_BATCH)
             .map(|c| serde_json::json!({"op": "stat", "paths": c}))
             .collect();
         let frames = self.request(&reqs)?;
-        let mut by_path: std::collections::HashMap<String, RemotePathStat> =
+        let mut by_path: std::collections::HashMap<String, RemotePathEvidence> =
             std::collections::HashMap::new();
         for fr in &frames {
             if let Some(e) = agent_error(fr) {
                 return Err(e);
             }
             let s = &fr["s"];
-            if s["err"].is_null() {
-                let (Some(p), Some(size), Some(mtime_ns), Some(dev), Some(ino)) = (
-                    s["p"].as_str(),
+            let Some(p) = s["p"].as_str() else {
+                continue;
+            };
+            let state = if s["err"].is_null() {
+                let (Some(size), Some(mtime_ns), Some(dev), Some(ino)) = (
                     s["s"].as_u64(),
                     s["m"].as_u64(),
                     s["d"].as_u64(),
@@ -2277,24 +2339,31 @@ impl AgentExec<'_> {
                 ) else {
                     continue;
                 };
-                by_path.insert(
-                    p.to_string(),
-                    RemotePathStat {
-                        size,
-                        mtime_ns,
-                        mtime_exact: true,
-                        dev,
-                        ino,
-                        is_dir: s["dir"] == true,
-                        is_file: s["file"] == true,
-                        metadata_valid: true,
-                    },
-                );
-            }
+                RemotePathEvidence::Occupied(RemotePathStat {
+                    size,
+                    mtime_ns,
+                    mtime_exact: true,
+                    dev,
+                    ino,
+                    is_dir: s["dir"] == true,
+                    is_file: s["file"] == true,
+                    metadata_valid: true,
+                })
+            } else if s["kind"] == "missing" {
+                RemotePathEvidence::Missing
+            } else {
+                RemotePathEvidence::Unknown
+            };
+            by_path.insert(p.to_string(), state);
         }
         Ok(paths
             .iter()
-            .map(|p| by_path.get(p.as_str()).copied())
+            .map(|p| {
+                by_path
+                    .get(p.as_str())
+                    .copied()
+                    .unwrap_or(RemotePathEvidence::Unknown)
+            })
             .collect())
     }
 
@@ -2688,9 +2757,10 @@ impl Opened<'_> {
         }
     }
 
-    /// Metadata of absolute paths, aligned with the input. `None` means
-    /// no usable evidence; it is deliberately not proof of absence.
-    pub(crate) fn stat_paths(&self, paths: &[String]) -> io::Result<Vec<Option<RemotePathStat>>> {
+    /// Metadata/state of absolute paths, aligned with the input. Only the
+    /// agent's structured ENOENT is positive absence; unknown is never proof
+    /// of absence.
+    pub(crate) fn stat_paths(&self, paths: &[String]) -> io::Result<Vec<RemotePathEvidence>> {
         match &self.tier {
             Tier::Agent(a) => a.stat_paths(paths),
             Tier::Shell(c) => stat_remote_paths(self.x, c, paths),

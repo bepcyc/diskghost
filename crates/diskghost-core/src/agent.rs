@@ -22,7 +22,7 @@
 //! | `{"op":"enumerate","root":"/abs","xdev":true}` | `{"f":{"p":<rel>,"s":<size>,"m":<mtime_ns>,"d":<dev>,"i":<ino>}}`… `{"skip":{"p":<lossy>,"why":..}}`… then `{"end":{"n":<files>,"complete":<bool>,"skipped":<n>}}` |
 //! | `{"op":"stat_fs","root":<path>}` | `{"fs":{"root":<canonical>,"id":<hex or null>,"mount":<path or null>,"mount_root":<encoded namespace path or null>,"cow":<bool>,"rotational":<bool>}}` |
 //! | `{"op":"hash","paths":[..],"sample":<bool>}` | `{"h":{"p":..,"full":<blake3 hex or null>,"sample":<blake3 hex or null>,"err":<null or msg>}}` per path, then `{"end":{"n":..}}` |
-//! | `{"op":"stat","paths":[..]}` | `{"s":{"p":..,"s":<size>,"m":<mtime_ns>,"d":<dev>,"i":<ino>,"dir":<bool>,"file":<bool>,"err":<null or msg>}}` per path, then `{"end":{"n":..}}` |
+//! | `{"op":"stat","paths":[..]}` | `{"s":{"p":..,"s":<size>,"m":<mtime_ns>,"d":<dev>,"i":<ino>,"dir":<bool>,"file":<bool>,"err":<null or msg>,"kind":"present"|"missing"|"permission"|"error"}}` per path, then `{"end":{"n":..}}` |
 //!
 //! Any failure of a request is one `{"error":{"code":..,"msg":..}}` frame
 //! (`version`, `bad_request`, `unknown_op`, `not_found`); the agent keeps
@@ -238,10 +238,18 @@ fn stat_paths(req: &Value, out: &mut dyn Write) -> io::Result<()> {
                 n += 1;
                 json!({"s": {"p": path, "s": st.size, "m": st.mtime_ns,
                              "d": st.dev, "i": st.ino, "dir": meta.is_dir(),
-                             "file": meta.is_file(), "err": null}})
+                             "file": meta.is_file(), "err": null, "kind": "present"}})
             }
-            Err(e) => json!({"s": {"p": path, "s": null, "m": null,
-                                   "d": null, "i": null, "dir": null, "err": e.to_string()}}),
+            Err(e) => {
+                let kind = match e.kind() {
+                    io::ErrorKind::NotFound => "missing",
+                    io::ErrorKind::PermissionDenied => "permission",
+                    _ => "error",
+                };
+                json!({"s": {"p": path, "s": null, "m": null,
+                             "d": null, "i": null, "dir": null,
+                             "err": e.to_string(), "kind": kind}})
+            }
         };
         emit(out, &frame)?;
     }
