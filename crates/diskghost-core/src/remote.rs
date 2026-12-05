@@ -723,13 +723,25 @@ printf 'mountinfo\0'
 cat /proc/self/mountinfo 2>/dev/null || true
 "#;
 
-/// `$1` = stat flavor, then paths: one NUL-terminated `size mtime_s dev ino`
-/// record per path, empty when it cannot be stat'ed.
+/// `$1` = stat flavor, then paths: one NUL-terminated
+/// `size mtime_s dev ino type` record per path, empty when the path does not
+/// exist (or its type cannot even be probed). Type is 0 for another object,
+/// 1 for a regular file and 2 for a directory. If type probing succeeds but
+/// metadata stat fails, the metadata fields are zero; the record still proves
+/// that the path is occupied and must never be read as absence.
 pub const STAT_SCRIPT: &str = r#"fl=$1; shift
 for f do
-  if [ -d "$f" ]; then s=
-  elif [ "$fl" = gnu ]; then s=$(stat -c '%s %Y %d %i' -- "$f" 2>/dev/null) || s=
-  else s=$(stat -f '%z %m %d %i' -- "$f" 2>/dev/null) || s=; fi
+  if [ -h "$f" ]; then k=0
+  elif [ -d "$f" ]; then k=2
+  elif [ -f "$f" ]; then k=1
+  elif [ -e "$f" ]; then k=0
+  else k=; fi
+  if [ -n "$k" ]; then
+    if [ "$fl" = gnu ]; then s=$(stat -c '%s %Y %d %i' -- "$f" 2>/dev/null) || s=
+    elif [ "$fl" = bsd ]; then s=$(stat -f '%z %m %d %i' -- "$f" 2>/dev/null) || s=
+    else s=; fi
+    if [ -n "$s" ]; then s="$s $k"; else s="0 0 0 0 $k"; fi
+  else s=; fi
   printf '%s\0' "$s"
 done
 "#;
@@ -1216,10 +1228,13 @@ fn stat_remote_paths(
     caps: &Capabilities,
     paths: &[String],
 ) -> io::Result<Vec<Option<RemotePathStat>>> {
+    // Even without a usable metadata-stat dialect the shell's type tests can
+    // prove occupancy. That negative evidence is mandatory: a missing file and
+    // a directory occupant must never collapse into the same migration state.
     let flavor = match caps.stat {
         StatFlavor::Gnu => "gnu",
         StatFlavor::Bsd => "bsd",
-        StatFlavor::None => return Ok(vec![None; paths.len()]),
+        StatFlavor::None => "none",
     };
     let mut out = vec![None; paths.len()];
     let mut groups: Vec<Vec<usize>> = Vec::new();
@@ -1254,14 +1269,16 @@ fn stat_remote_paths(
                 .split_whitespace()
                 .filter_map(|w| w.parse().ok())
                 .collect();
-            if let [size, secs, dev, ino] = nums.as_slice() {
+            if let [size, secs, dev, ino, kind] = nums.as_slice() {
                 out[i] = Some(RemotePathStat {
                     size: *size,
                     mtime_ns: secs.saturating_mul(1_000_000_000),
                     mtime_exact: false,
                     dev: *dev,
                     ino: *ino,
-                    is_dir: false,
+                    is_dir: *kind == 2,
+                    is_file: *kind == 1,
+                    metadata_valid: *ino != 0,
                 });
             }
         }
@@ -1304,8 +1321,8 @@ fn fill_missing_dev(
                 .split_whitespace()
                 .filter_map(|w| w.parse().ok())
                 .collect();
-            if let [size, _secs, dev, ino] = nums.as_slice() {
-                if *size == f.size && *ino == f.ino {
+            if let [size, _secs, dev, ino, kind] = nums.as_slice() {
+                if *kind == 1 && *ino != 0 && *size == f.size && *ino == f.ino {
                     f.dev = *dev;
                 }
             }
@@ -1417,7 +1434,7 @@ pub fn enum_remote_live(
                 .filter_map(|w| w.parse().ok())
                 .collect();
             match f.as_slice() {
-                [size, secs, dev, ino] => files.push(RemoteFile {
+                [size, secs, dev, ino, kind] if *kind == 1 && *ino != 0 => files.push(RemoteFile {
                     path: rel.clone(),
                     size: *size,
                     mtime_ns: secs.saturating_mul(1_000_000_000),
@@ -2116,6 +2133,11 @@ pub(crate) struct RemotePathStat {
     pub(crate) dev: u64,
     pub(crate) ino: u64,
     pub(crate) is_dir: bool,
+    pub(crate) is_file: bool,
+    /// Whether size/mtime/device/inode are real metadata. A typed shell record
+    /// may instead prove only that the path is occupied; even then it is
+    /// negative evidence against moving a stale row there, never usable proof.
+    pub(crate) metadata_valid: bool,
 }
 
 /// The agent's answer to `hello`.
@@ -2264,6 +2286,8 @@ impl AgentExec<'_> {
                         dev,
                         ino,
                         is_dir: s["dir"] == true,
+                        is_file: s["file"] == true,
+                        metadata_valid: true,
                     },
                 );
             }

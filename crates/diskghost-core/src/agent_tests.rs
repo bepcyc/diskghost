@@ -242,11 +242,13 @@ mod unix {
         assert_eq!(frames[0]["d"], meta.dev());
         assert_eq!(frames[0]["i"], meta.ino());
         assert_eq!(frames[0]["dir"], false);
+        assert_eq!(frames[0]["file"], true);
         assert!(frames[0]["err"].is_null());
         assert_eq!(frames[1]["p"], s(&missing));
         assert!(frames[1]["err"].is_string());
         assert_eq!(frames[2]["p"], s(&root));
         assert_eq!(frames[2]["dir"], true);
+        assert_eq!(frames[2]["file"], false);
         assert_eq!(out.last().unwrap()["end"]["n"], 2, "missing is not counted");
     }
 

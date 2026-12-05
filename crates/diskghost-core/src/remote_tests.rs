@@ -4529,3 +4529,73 @@ fn scan_generation_provenance_does_not_cross_generations() {
         "a different scan generation is not provenance for the missing row: {paths:?}"
     );
 }
+
+#[test]
+fn directory_occupants_block_scan_generation_inheritance() {
+    let scan = "/storage/remote";
+    let visible = format!("{scan}/visible.bin");
+    let legacy_dir = format!("{scan}/indexed/gone.bin");
+    let correct_dir = "/corrected.bin";
+    let trigger = format!("{scan}/trigger.bin");
+    let h = btrfs_boundary_fixture(scan);
+    let visible_ino = h.put(&visible, b"visible", T0);
+    let legacy_gone_ino = h.put(&legacy_dir, b"gone", T0 + 1);
+    let correct_gone_ino = h.put(correct_dir, b"correct-gone", T0 + 2);
+    h.remove(&legacy_dir);
+    h.remove(correct_dir);
+    // The exact file is gone and a directory now occupies each interpretation.
+    // A typed shell stat record must prove occupancy; otherwise scan-generation
+    // inheritance would move stale digest evidence onto the directory.
+    h.dirs.lock().unwrap().insert(legacy_dir.clone());
+    h.dirs.lock().unwrap().insert(correct_dir.to_string());
+    h.put(&trigger, b"trigger", T0 + 3);
+
+    let e = Estate::new("remote-directory-coordinate-occupant");
+    let uuid = "ssh://dg-test/b7f5ca11";
+    let loc = seed_remote_location(&e, uuid, "/");
+    seed_scan_root(&e, loc, "");
+    seed_file(
+        &e,
+        loc,
+        "visible.bin",
+        7,
+        0,
+        visible_ino,
+        Some(vec![7u8; 16]),
+    );
+    seed_file(
+        &e,
+        loc,
+        "indexed/gone.bin",
+        4,
+        0,
+        legacy_gone_ino,
+        Some(vec![8u8; 16]),
+    );
+    seed_file(
+        &e,
+        loc,
+        "corrected.bin",
+        11,
+        0,
+        correct_gone_ino,
+        Some(vec![9u8; 16]),
+    );
+
+    let outcome = scan_unless_covered(&e, scan, &h);
+    assert!(matches!(
+        outcome,
+        crate::index::RemoteIndexOutcome::Indexed(_)
+    ));
+    let paths = seed_file_paths(&e, loc);
+    assert!(
+        paths.contains(&"storage/remote/visible.bin".to_string()),
+        "the exact legacy row must still be repaired: {paths:?}"
+    );
+    assert!(
+        !paths.iter().any(|p| p.contains("gone.bin")
+            || p == "corrected.bin"
+            || p == "storage/remote/corrected.bin"),
+        "a directory occupant must never inherit stale file evidence: {paths:?}"
+    );
+}

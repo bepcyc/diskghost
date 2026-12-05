@@ -977,17 +977,23 @@ impl RemoteExec for FakeHost {
                 let files = self.files.lock().unwrap();
                 let mut o = Vec::new();
                 for p in paths {
-                    if let (Some(f), true) = (files.get(*p), *flavor == self.stat) {
-                        o.extend(
-                            format!(
-                                "{} {} {} {}",
-                                f.content.len(),
-                                f.mtime_ns / 1_000_000_000,
-                                self.dev_at(p),
-                                f.ino
-                            )
-                            .as_bytes(),
-                        );
+                    if let Some(f) = files.get(*p) {
+                        if *flavor == self.stat && self.stat != "none" {
+                            o.extend(
+                                format!(
+                                    "{} {} {} {} 1",
+                                    f.content.len(),
+                                    f.mtime_ns / 1_000_000_000,
+                                    self.dev_at(p),
+                                    f.ino
+                                )
+                                .as_bytes(),
+                            );
+                        } else {
+                            o.extend(b"0 0 0 0 1");
+                        }
+                    } else if self.dirs.lock().unwrap().contains(*p) {
+                        o.extend(format!("0 0 {} 0 2", self.dev_at(p)).as_bytes());
                     }
                     o.push(0);
                 }
@@ -1105,6 +1111,7 @@ impl RemoteExec for FakeHost {
                                     "d": self.dev_at(&path),
                                     "i": f.ino,
                                     "dir": false,
+                                    "file": true,
                                     "err": null,
                                 }})
                                 .to_string();
@@ -1117,6 +1124,7 @@ impl RemoteExec for FakeHost {
                                     "d": self.dev_at(&path),
                                     "i": 0,
                                     "dir": true,
+                                    "file": false,
                                     "err": null,
                                 }})
                                 .to_string();

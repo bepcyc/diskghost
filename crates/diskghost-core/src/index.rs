@@ -1527,7 +1527,8 @@ fn coordinate_stat_evidence(sample: &CoordinateSample, st: crate::remote::Remote
     };
     sample.ino != 0
         && sample.size >= 0
-        && !st.is_dir
+        && st.metadata_valid
+        && st.is_file
         && st.size == sample.size as u64
         && st.ino == sample.ino as u64
         && same_mtime
