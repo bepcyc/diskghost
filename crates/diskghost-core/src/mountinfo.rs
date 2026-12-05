@@ -1,7 +1,7 @@
 //! Linux `/proc/self/mountinfo` parsing shared by the shell-tier resolution
-//! and the remote agent. Only the two path fields are needed here: field 4
-//! is the root of the filesystem subtree exposed by the mount, field 5 the
-//! mountpoint. Both use octal escaping for whitespace and backslash.
+//! and the remote agent. Field 4 is the root of the filesystem subtree
+//! exposed by the mount, field 5 the mountpoint. Both use octal escaping for
+//! whitespace and backslash; other bytes may be raw and need not be UTF-8.
 
 /// One mountinfo path pair.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -9,48 +9,75 @@ pub(crate) struct MountEntry {
     /// Kernel mount id (mountinfo field 1).
     pub(crate) id: u64,
     /// Filesystem-relative subtree exposed at `point` (`/` for a whole
-    /// filesystem, `/subtree` for a bind of one).
-    pub(crate) root: String,
-    /// Where that subtree is mounted.
-    pub(crate) point: String,
+    /// filesystem, `/subtree` for a bind of one), as raw path bytes.
+    pub(crate) root: Vec<u8>,
+    /// Where that subtree is mounted, as raw path bytes.
+    pub(crate) point: Vec<u8>,
 }
 
 /// mountinfo octal-escapes space, tab, newline and backslash as `\040` etc.
-fn unescape(s: &str) -> String {
-    let b = s.as_bytes();
-    let mut out = Vec::with_capacity(b.len());
+fn unescape(s: &[u8]) -> Vec<u8> {
+    let mut out = Vec::with_capacity(s.len());
     let mut i = 0;
-    while i < b.len() {
-        if b[i] == b'\\' && i + 3 < b.len() {
+    while i < s.len() {
+        if s[i] == b'\\' && i + 3 < s.len() {
             let oct = &s[i + 1..i + 4];
-            if oct.bytes().all(|c| matches!(c, b'0'..=b'7')) {
-                if let Ok(n) = u8::from_str_radix(oct, 8) {
+            if oct.iter().all(|c| matches!(c, b'0'..=b'7')) {
+                let n = u16::from(oct[0] - b'0') * 64
+                    + u16::from(oct[1] - b'0') * 8
+                    + u16::from(oct[2] - b'0');
+                if let Ok(n) = u8::try_from(n) {
                     out.push(n);
                     i += 4;
                     continue;
                 }
             }
         }
-        out.push(b[i]);
+        out.push(s[i]);
         i += 1;
     }
-    String::from_utf8_lossy(&out).into_owned()
+    out
 }
 
-/// The root/mountpoint pairs in mountinfo text. Malformed lines are ignored:
-/// mountinfo is a kernel format, and a partial answer must never become a
-/// guessed path.
-pub(crate) fn parse(info: &str) -> Vec<MountEntry> {
-    info.lines()
+/// Losslessly encode raw path bytes into ASCII for an opaque namespace.
+/// `%` itself is encoded, making the mapping injective: a raw byte `0xff`,
+/// valid UTF-8 text containing U+FFFD, and literal text `%FF` can never
+/// collapse into one another.
+pub(crate) fn encode_path_bytes(bytes: &[u8]) -> String {
+    let mut out = String::new();
+    for &b in bytes {
+        if b.is_ascii_alphanumeric() || matches!(b, b'.' | b'_' | b'-') {
+            out.push(b as char);
+        } else {
+            out.push_str(&format!("%{b:02X}"));
+        }
+    }
+    out
+}
+
+fn fields(line: &[u8]) -> Vec<&[u8]> {
+    // mountinfo fields are separated by spaces. Tabs and newlines inside
+    // paths are octal-escaped, while other control bytes can occur raw and
+    // must not become accidental field separators.
+    line.split(|b| *b == b' ')
+        .filter(|f| !f.is_empty())
+        .collect()
+}
+
+/// The root/mountpoint pairs in raw mountinfo bytes. Malformed lines are
+/// ignored: mountinfo is a kernel format, and a partial answer must never
+/// become a guessed path.
+pub(crate) fn parse(info: &[u8]) -> Vec<MountEntry> {
+    info.split(|b| *b == b'\n')
         .filter_map(|line| {
-            let fields: Vec<&str> = line.split_whitespace().collect();
-            if fields.len() < 5 {
+            let f = fields(line);
+            if f.len() < 5 {
                 return None;
             }
-            let id = fields[0].parse().ok()?;
-            let root = unescape(fields[3]);
-            let point = unescape(fields[4]);
-            (root.starts_with('/') && point.starts_with('/')).then_some(MountEntry {
+            let id = std::str::from_utf8(f[0]).ok()?.parse().ok()?;
+            let root = unescape(f[3]);
+            let point = unescape(f[4]);
+            (root.starts_with(b"/") && point.starts_with(b"/")).then_some(MountEntry {
                 id,
                 root,
                 point,
@@ -59,17 +86,17 @@ pub(crate) fn parse(info: &str) -> Vec<MountEntry> {
         .collect()
 }
 
-/// The exposed subtree root of exactly `mountpoint`.
-pub(crate) fn root_at(info: &str, mountpoint: &str) -> Option<String> {
+/// The exposed subtree root of exactly `mountpoint`, encoded losslessly.
+pub(crate) fn root_at(info: &[u8], mountpoint: &str) -> Option<String> {
     parse(info)
         .into_iter()
         .rev()
-        .find(|e| e.point == mountpoint)
-        .map(|e| e.root)
+        .find(|e| e.point == mountpoint.as_bytes())
+        .map(|e| encode_path_bytes(&e.root))
 }
 
 /// The entry with exactly this kernel mount id.
-pub(crate) fn by_id(info: &str, id: u64) -> Option<MountEntry> {
+pub(crate) fn by_id(info: &[u8], id: u64) -> Option<MountEntry> {
     parse(info).into_iter().find(|e| e.id == id)
 }
 
@@ -79,21 +106,34 @@ mod tests {
 
     #[test]
     fn mountinfo_paths_are_unescaped_and_ids_are_read() {
-        let info = "10 0 0:1 / / rw - ext4 /dev/root rw\n\
-                    20 10 0:2 /sub /mnt/bind rw - tmpfs tmpfs rw\n\
-                    30 10 0:3 / /mnt/my\\040dir rw - tmpfs tmpfs rw\n";
+        let info = b"10 0 0:1 / / rw - ext4 /dev/root rw\n\
+                     20 10 0:2 /sub /mnt/bind rw - tmpfs tmpfs rw\n\
+                     30 10 0:3 / /mnt/my\\040dir rw - tmpfs tmpfs rw\n";
         let entries = parse(info);
         assert_eq!(entries[1].id, 20);
-        assert_eq!(entries[1].root, "/sub");
-        assert_eq!(entries[2].point, "/mnt/my dir");
-        assert_eq!(root_at(info, "/mnt/my dir").as_deref(), Some("/"));
-        assert_eq!(by_id(info, 20).unwrap().point, "/mnt/bind");
+        assert_eq!(entries[1].root, b"/sub");
+        assert_eq!(entries[2].point, b"/mnt/my dir");
+        assert_eq!(root_at(info, "/mnt/my dir").as_deref(), Some("%2F"));
+        assert_eq!(by_id(info, 20).unwrap().point, b"/mnt/bind");
+        assert_eq!(unescape(b"/bad\\777"), b"/bad\\777");
     }
 
     #[test]
     fn a_later_overmount_at_the_same_mountpoint_wins() {
-        let info = "1 0 0:1 /alpha /mnt rw - tmpfs tmpfs rw\n\
-                    2 1 0:1 /beta /mnt rw - tmpfs tmpfs rw\n";
-        assert_eq!(root_at(info, "/mnt").as_deref(), Some("/beta"));
+        let info = b"1 0 0:1 /alpha /mnt rw - tmpfs tmpfs rw\n\
+                     2 1 0:1 /beta /mnt rw - tmpfs tmpfs rw\n";
+        assert_eq!(root_at(info, "/mnt").as_deref(), Some("%2Fbeta"));
+    }
+
+    #[test]
+    fn raw_non_utf8_and_replacement_text_never_collapse() {
+        let raw = encode_path_bytes(b"/bad/\xff");
+        let replacement = encode_path_bytes("/bad/\u{fffd}".as_bytes());
+        let literal = encode_path_bytes(b"/bad/%FF");
+        assert_eq!(raw, "%2Fbad%2F%FF");
+        assert_eq!(replacement, "%2Fbad%2F%EF%BF%BD");
+        assert_eq!(literal, "%2Fbad%2F%25FF");
+        assert_ne!(raw, replacement);
+        assert_ne!(raw, literal);
     }
 }

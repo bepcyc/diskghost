@@ -820,8 +820,9 @@ pub struct RemoteRoot {
     /// The mountpoint of the root's filesystem; `None` when the host told
     /// none, or one that is not a path prefix of `root`.
     pub mount: Option<String>,
-    /// The filesystem subtree exposed at `mount` (mountinfo field 4): `/`
-    /// for a whole filesystem, or another path for a bind/subtree mount.
+    /// The filesystem subtree exposed at `mount` (mountinfo field 4),
+    /// losslessly ASCII-encoded as a namespace path: `%2F` for a whole
+    /// filesystem, or another encoded path for a bind/subtree mount.
     /// `None` when the host cannot report mountinfo.
     pub mount_root: Option<String>,
 }
@@ -853,8 +854,7 @@ fn resolve_root_flavor(x: &dyn RemoteExec, path: &str, flavor: &str) -> io::Resu
     let text = std::str::from_utf8(&out.stdout[..head_len])
         .map_err(|_| io::Error::new(io::ErrorKind::InvalidData, "remote path is not UTF-8"))?
         .to_string();
-    let mountinfo_text =
-        marker_at.map(|i| String::from_utf8_lossy(&out.stdout[i + marker.len()..]).into_owned());
+    let mountinfo_bytes = marker_at.map(|i| &out.stdout[i + marker.len()..]);
     // The answer is line-framed, so a canonical path with a newline in it
     // would come back cut at that newline — a different folder. The script
     // always prints exactly three lines before the sentinel and the third
@@ -908,10 +908,10 @@ fn resolve_root_flavor(x: &dyn RemoteExec, path: &str, flavor: &str) -> io::Resu
             _ => None,
         })
         .filter(|m| is_under(&root, m));
-    let mount_root = mountinfo_text.and_then(|info| {
+    let mount_root = mountinfo_bytes.and_then(|info| {
         mount
             .as_deref()
-            .and_then(|m| crate::mountinfo::root_at(&info, m))
+            .and_then(|m| crate::mountinfo::root_at(info, m))
     });
     Ok(RemoteRoot {
         root,
@@ -920,6 +920,29 @@ fn resolve_root_flavor(x: &dyn RemoteExec, path: &str, flavor: &str) -> io::Resu
         mount,
         mount_root,
     })
+}
+
+/// Whether an agent frame is canonical output of the byte-level namespace
+/// encoder: safe bytes, plus `%` only before two uppercase hex digits.
+fn canonical_encoded_namespace(s: &str) -> bool {
+    let b = s.as_bytes();
+    let mut i = 0;
+    while i < b.len() {
+        if b[i].is_ascii_alphanumeric() || matches!(b[i], b'.' | b'_' | b'-') {
+            i += 1;
+            continue;
+        }
+        if b[i] == b'%'
+            && i + 2 < b.len()
+            && (b[i + 1].is_ascii_digit() || matches!(b[i + 1], b'A'..=b'F'))
+            && (b[i + 2].is_ascii_digit() || matches!(b[i + 2], b'A'..=b'F'))
+        {
+            i += 3;
+            continue;
+        }
+        return false;
+    }
+    !b.is_empty()
 }
 
 /// Percent-encode a namespace path for the suffix of a remote volume uuid.
@@ -944,8 +967,8 @@ pub(crate) fn encode_mount_namespace(path: &str) -> String {
 pub(crate) fn filesystem_namespace(rr: &RemoteRoot) -> Option<(&str, Option<String>)> {
     let (id, mount) = (rr.fsid.as_deref()?, rr.mount.as_deref()?);
     let namespace = match rr.mount_root.as_deref() {
-        Some("/") => None,
-        Some(root) => Some(format!("root:{}", encode_mount_namespace(root))),
+        Some("%2F") => None,
+        Some(root) => Some(format!("root:{root}")),
         None if mount == "/" => None,
         None => Some(format!("mount:{}", encode_mount_namespace(mount))),
     };
@@ -1546,13 +1569,16 @@ if [ -f "$d/$1" ] && [ -x "$d/$1" ]; then echo "have $d/$1"; else echo "need $d/
 /// The only command that writes on a remote host, and only inside
 /// `$HOME/.cache/diskghost/`: a temp file, checked for its full length,
 /// made executable and moved — never over an existing file (`mv -n`) —
-/// to its content-addressed name. Prints the final path. Nothing is ever
-/// removed: an interrupted upload leaves its `.tmp` file behind.
+/// to its content-addressed name. Prints the final path. The temp file is
+/// removed on every failure or interruption and after a successful move, so
+/// repeated failed uploads cannot grow the remote cache without bound.
 pub const UPLOAD_SCRIPT: &str = r#"set -e
 [ -n "$HOME" ] || exit 5
 d="$HOME/.cache/diskghost"
 mkdir -p "$d"
 t="$d/.$1.tmp.$$"
+trap 'rm -f "$t"' EXIT
+trap 'exit 143' HUP INT TERM
 cat > "$t"
 [ "$(wc -c < "$t" | tr -d ' ')" = "$2" ] || exit 4
 chmod 755 "$t"
@@ -1811,7 +1837,7 @@ impl AgentExec<'_> {
                 mount: mount.map(str::to_string),
                 mount_root: fs["mount_root"]
                     .as_str()
-                    .filter(|r| r.starts_with('/'))
+                    .filter(|r| canonical_encoded_namespace(r))
                     .map(str::to_string),
                 root,
             },

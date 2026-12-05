@@ -1394,15 +1394,74 @@ fn the_same_remote_inode_is_one_physical_copy_across_subtree_namespaces() {
     );
 }
 
-#[test]
-fn unknown_mountinfo_never_satisfies_live_coverage_by_a_mountpoint_alone() {
-    let e = Estate::new("remote-unknown-subtree-coverage");
+fn assert_unknown_mountinfo_scans_again(
+    name: &str,
+    url: &str,
+    mount: Option<&str>,
+    mode: AgentMode,
+) {
+    let e = Estate::new(name);
     let h = FakeHost::linux()
-        .with_mount(Some("/storage"))
+        .with_mount(mount)
         .without_mountinfo_for_test();
     h.put("/storage/f.bin", b"f", T0);
+    e.add_remote(url, &h).unwrap();
+    let finds_before = h.count(|c| c.first().map(String::as_str) == Some("find"));
+    let again = crate::index::remote_scan_unless_covered_with(
+        &e.idx,
+        url,
+        &h,
+        mode,
+        None,
+        &Progress::default(),
+    )
+    .unwrap();
+    assert!(matches!(
+        again,
+        crate::index::RemoteIndexOutcome::Indexed(_)
+    ));
+    assert_eq!(
+        h.count(|c| c.first().map(String::as_str) == Some("find")),
+        finds_before + 1
+    );
+}
+
+#[test]
+fn unknown_mountinfo_never_satisfies_live_coverage_in_either_tier() {
+    for (name, mode) in [
+        ("remote-unknown-subtree-never", AgentMode::Never),
+        ("remote-unknown-subtree-auto", AgentMode::Auto),
+    ] {
+        assert_unknown_mountinfo_scans_again(name, URL, Some("/storage"), mode);
+    }
+}
+
+#[test]
+fn unknown_mountinfo_at_the_root_mount_never_satisfies_live_coverage() {
+    // `/` can itself expose a btrfs subvolume or bind root. Without
+    // mountinfo that is unknown too, so even the bare-fsid namespace cannot
+    // skip an online scan.
+    for (name, mode) in [
+        ("remote-unknown-root-never", AgentMode::Never),
+        ("remote-unknown-root-auto", AgentMode::Auto),
+    ] {
+        assert_unknown_mountinfo_scans_again(name, URL, Some("/"), mode);
+    }
+}
+
+#[test]
+fn raw_non_utf8_mountinfo_roots_do_not_collide_with_valid_text() {
+    let e = Estate::new("remote-mountinfo-byte-injective");
+    let h = FakeHost::linux().with_nested_mount_same_fsid_for_test("/storage", "/alpha");
+    h.put("/storage/f.bin", b"f", T0);
+    // First generation: the exposed subtree contains valid UTF-8 U+FFFD.
+    h.set_mountinfo_root_bytes_for_test("/alpha-\u{fffd}".as_bytes());
     let first = e.add_remote(URL, &h).unwrap();
-    assert_eq!(first.uuid, "ssh://dg-test/a1b2c3d4@mount:%2Fstorage");
+    assert_eq!(first.uuid, "ssh://dg-test/a1b2c3d4@root:%2Falpha-%EF%BF%BD");
+    // Same mountpoint and fsid, but now the raw exposed byte is 0xff. These
+    // are different filesystem subtrees; coverage must scan rather than
+    // collapse both through replacement-character decoding.
+    h.set_mountinfo_root_bytes_for_test(b"/alpha-\xff");
     let finds_before = h.count(|c| c.first().map(String::as_str) == Some("find"));
     let again = crate::index::remote_scan_unless_covered_with(
         &e.idx,
@@ -1413,10 +1472,14 @@ fn unknown_mountinfo_never_satisfies_live_coverage_by_a_mountpoint_alone() {
         &Progress::default(),
     )
     .unwrap();
-    assert!(matches!(
-        again,
-        crate::index::RemoteIndexOutcome::Indexed(_)
-    ));
+    match again {
+        crate::index::RemoteIndexOutcome::Indexed(scan) => {
+            assert_eq!(scan.uuid, "ssh://dg-test/a1b2c3d4@root:%2Falpha-%FF")
+        }
+        crate::index::RemoteIndexOutcome::AlreadyCovered { .. } => {
+            panic!("distinct raw and replacement-text roots were collapsed")
+        }
+    }
     assert_eq!(
         h.count(|c| c.first().map(String::as_str) == Some("find")),
         finds_before + 1
@@ -2141,6 +2204,7 @@ fn the_agent_tier_resolves_the_same_location_as_the_shell_tier() {
         // one remote filesystem is one location whichever tier lists it.
         assert_eq!(fs.root.fsid, shell.fsid);
         assert_eq!(fs.root.mount, shell.mount);
+        assert_eq!(fs.root.mount_root, shell.mount_root);
     }
 }
 
@@ -2282,9 +2346,12 @@ fn the_upload_is_the_only_writing_command_and_stays_in_the_cache_dir() {
     assert_eq!(writing.len(), 1, "{writing:#?}");
     assert_eq!(kind(&writing[0]), "upload");
     let script = &writing[0][2];
-    for w in ["rm ", "rm -", "unlink", "-delete", "truncate"] {
+    // Cleanup is confined to the one temporary upload path. No broader
+    // removal primitive may appear in the only writing command.
+    for w in ["rm -r", "rm -f $", "unlink", "-delete", "truncate"] {
         assert!(!script.contains(w), "{script}");
     }
+    assert!(script.contains("trap 'rm -f \"$t\"' EXIT"), "{script}");
     // Every path the script writes is under the cache dir.
     for line in script.lines() {
         if line.contains("cat >") || line.contains("chmod") || line.contains("mv -n") {
@@ -2296,6 +2363,52 @@ fn the_upload_is_the_only_writing_command_and_stays_in_the_cache_dir() {
     for p in cached {
         assert!(p.starts_with(&h.agent_dir()), "{p}");
     }
+}
+
+#[test]
+#[cfg(unix)]
+fn the_exact_upload_script_removes_a_truncated_temp_file() {
+    let e = Estate::new("agent-upload-temp-cleanup");
+    let home = e.dir.join("remote-home");
+    std::fs::create_dir_all(&home).unwrap();
+    let run = |bytes: &[u8], claimed: &str| {
+        let mut child = std::process::Command::new("sh")
+            .arg("-c")
+            .arg(UPLOAD_SCRIPT)
+            .arg("sh")
+            .arg("agent-test")
+            .arg(claimed)
+            .env("HOME", &home)
+            .stdin(std::process::Stdio::piped())
+            .stdout(std::process::Stdio::piped())
+            .stderr(std::process::Stdio::piped())
+            .spawn()
+            .unwrap();
+        use std::io::Write;
+        child.stdin.as_mut().unwrap().write_all(bytes).unwrap();
+        child.wait_with_output().unwrap()
+    };
+    let short = run(b"abc", "5");
+    assert_eq!(short.status.code(), Some(4));
+    let cache = home.join(".cache/diskghost");
+    let left: Vec<_> = std::fs::read_dir(&cache).unwrap().collect();
+    assert!(left.is_empty(), "truncated upload left {left:?}");
+    let full = run(b"abcde", "5");
+    assert!(full.status.success(), "{full:?}");
+    let names: Vec<String> = std::fs::read_dir(&cache)
+        .unwrap()
+        .map(|e| e.unwrap().file_name().to_string_lossy().into_owned())
+        .collect();
+    assert_eq!(names, ["agent-test"]);
+    // If the content-addressed destination appeared concurrently, `mv -n`
+    // is a no-op; the exit trap must still remove the losing temp file.
+    let again = run(b"abcde", "5");
+    assert!(again.status.success(), "{again:?}");
+    let names: Vec<String> = std::fs::read_dir(&cache)
+        .unwrap()
+        .map(|e| e.unwrap().file_name().to_string_lossy().into_owned())
+        .collect();
+    assert_eq!(names, ["agent-test"]);
 }
 
 #[test]

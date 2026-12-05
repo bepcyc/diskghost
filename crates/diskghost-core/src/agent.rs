@@ -20,7 +20,7 @@
 //! |---|---|
 //! | `{"v":1,"op":"hello"}` | `{"v":1,"agent":"diskghost","ver":..,"os":..,"arch":..,"blake3":true}` |
 //! | `{"op":"enumerate","root":"/abs","xdev":true}` | `{"f":{"p":<rel>,"s":<size>,"m":<mtime_ns>,"d":<dev>,"i":<ino>}}`… `{"skip":{"p":<lossy>,"why":..}}`… then `{"end":{"n":<files>,"complete":<bool>,"skipped":<n>}}` |
-//! | `{"op":"stat_fs","root":<path>}` | `{"fs":{"root":<canonical>,"id":<hex or null>,"mount":<path or null>,"mount_root":<path or null>,"cow":<bool>,"rotational":<bool>}}` |
+//! | `{"op":"stat_fs","root":<path>}` | `{"fs":{"root":<canonical>,"id":<hex or null>,"mount":<path or null>,"mount_root":<encoded namespace path or null>,"cow":<bool>,"rotational":<bool>}}` |
 //! | `{"op":"hash","paths":[..],"sample":<bool>}` | `{"h":{"p":..,"full":<blake3 hex or null>,"sample":<blake3 hex or null>,"err":<null or msg>}}` per path, then `{"end":{"n":..}}` |
 //!
 //! Any failure of a request is one `{"error":{"code":..,"msg":..}}` frame
@@ -239,14 +239,19 @@ fn stat_fs(req: &Value, out: &mut dyn Write) -> io::Result<()> {
 /// filesystem shares the device but is still another mountpoint.
 #[cfg(target_os = "linux")]
 fn mount_info(path: &Path) -> Option<(PathBuf, Option<String>)> {
-    let info = std::fs::read_to_string("/proc/self/mountinfo").ok()?;
+    let info = std::fs::read("/proc/self/mountinfo").ok()?;
     // statx reports the mount that path resolution really reaches. Matching
     // its id is exact even when an ancestor overmount leaves a now-hidden
     // child mount with a lexically longer mountpoint in mountinfo.
     // If the kernel cannot tell the mount id (or the table raced it), stay
     // unknown rather than guessing a lexically matching hidden mount.
     let entry = mount_id(path).and_then(|id| crate::mountinfo::by_id(&info, id))?;
-    Some((PathBuf::from(entry.point), Some(entry.root)))
+    use std::os::unix::ffi::OsStringExt;
+    let point = PathBuf::from(std::ffi::OsString::from_vec(entry.point));
+    Some((
+        point,
+        Some(crate::mountinfo::encode_path_bytes(&entry.root)),
+    ))
 }
 
 #[cfg(target_os = "linux")]
@@ -261,7 +266,7 @@ fn mount_id(path: &Path) -> Option<u64> {
             libc::AT_FDCWD,
             c.as_ptr(),
             0,
-            libc::STATX_BASIC_STATS,
+            libc::STATX_BASIC_STATS | libc::STATX_MNT_ID,
             buf.as_mut_ptr(),
         )
     };
@@ -270,7 +275,7 @@ fn mount_id(path: &Path) -> Option<u64> {
     }
     // SAFETY: the kernel initialized the plain-old-data statx buffer on rc 0.
     let stx = unsafe { buf.assume_init() };
-    (stx.stx_mnt_id != 0).then_some(stx.stx_mnt_id)
+    (stx.stx_mask & libc::STATX_MNT_ID != 0 && stx.stx_mnt_id != 0).then_some(stx.stx_mnt_id)
 }
 
 #[cfg(all(unix, not(target_os = "linux")))]

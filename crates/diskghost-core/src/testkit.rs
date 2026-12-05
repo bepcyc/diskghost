@@ -470,6 +470,9 @@ pub(crate) struct FakeHost {
     /// model the boundary `find -xdev` obeys without touching a real mount.
     pub(crate) nested_mounts: Mutex<BTreeMap<String, (String, String, String)>>,
     pub(crate) mountinfo: AtomicBool,
+    /// Exact raw bytes to emit as the mountinfo root field instead of the
+    /// model's UTF-8 exposed root. This can represent non-UTF8 Linux paths.
+    pub(crate) mountinfo_root_bytes: Mutex<Option<Vec<u8>>>,
     pub(crate) files: Mutex<BTreeMap<String, FakeFile>>,
     pub(crate) dirs: Mutex<BTreeSet<String>>,
     pub(crate) down: AtomicBool,
@@ -509,6 +512,7 @@ impl FakeHost {
             mount: Some("/".into()),
             nested_mounts: Mutex::new(BTreeMap::new()),
             mountinfo: AtomicBool::new(true),
+            mountinfo_root_bytes: Mutex::new(None),
             files: Mutex::new(BTreeMap::new()),
             dirs: Mutex::new(["/".to_string(), "/home".into(), "/home/u".into()].into()),
             down: AtomicBool::new(false),
@@ -581,6 +585,13 @@ impl FakeHost {
     pub(crate) fn without_mountinfo_for_test(self) -> FakeHost {
         self.mountinfo.store(false, Ordering::SeqCst);
         self
+    }
+
+    /// Change the raw root bytes mountinfo reports for the current mount.
+    /// The byte string is already in mountinfo wire form (octal escaping is
+    /// the caller's responsibility), so tests can use raw non-UTF8 bytes.
+    pub(crate) fn set_mountinfo_root_bytes_for_test(&self, root: &[u8]) {
+        *self.mountinfo_root_bytes.lock().unwrap() = Some(root.to_vec());
     }
 
     /// The `stat` dialect: `gnu`, `bsd` or `none`.
@@ -805,20 +816,22 @@ impl RemoteExec for FakeHost {
                     (_, Some(m)) => format!("df /dev/fake0 1000 500 500 50% {m}"),
                     (_, None) => "df ".to_string(),
                 };
-                let mut answer = format!("{root}\n{fs}\n{mount}\nmountinfo\n");
+                let mut answer = format!("{root}\n{fs}\n{mount}\nmountinfo\n").into_bytes();
                 if self.mountinfo.load(Ordering::SeqCst) {
                     if let (Some(point), Some(exposed)) = (&mountpoint, &mount_root) {
                         fn esc(s: &str) -> String {
                             s.replace('\\', "\\134").replace(' ', "\\040")
                         }
-                        answer += &format!(
-                            "1 0 0:1 {} {} rw - tmpfs tmpfs rw\n",
-                            esc(exposed),
-                            esc(point)
-                        );
+                        answer.extend(b"1 0 0:1 ");
+                        if let Some(raw) = self.mountinfo_root_bytes.lock().unwrap().as_ref() {
+                            answer.extend(raw);
+                        } else {
+                            answer.extend(esc(exposed).as_bytes());
+                        }
+                        answer.extend(format!(" {} rw - tmpfs tmpfs rw\n", esc(point)).as_bytes());
                     }
                 }
-                ok(answer.into_bytes())
+                ok(answer)
             }
             ["find", root, "-xdev", "-type", "f", "-printf", fmt] => {
                 if !self.printf {

@@ -1356,6 +1356,13 @@ fn scan_root_covers(scan_root: &str, target: &str) -> bool {
             .is_some_and(|rest| rest.starts_with('/'))
 }
 
+/// Whether live resolution proved which filesystem subtree the mount
+/// exposes. Without mountinfo even a `/` mountpoint can be a subvolume or
+/// bind root, so no earlier rows may satisfy another online scan request.
+fn remote_exposed_subtree_unknown(rr: &crate::remote::RemoteRoot) -> bool {
+    rr.mount_root.is_none()
+}
+
 /// Whether location `uuid` exists and one of its scan roots covers the
 /// mountpoint-relative target prefix. Because the uuid names the remote
 /// filesystem, a nested mount cannot satisfy this test merely by sharing a
@@ -1447,7 +1454,9 @@ pub(crate) fn remote_scan_unless_covered_with(
             Ok(shell_opened) => {
                 let (uuid, _, prefix) =
                     remote_volume_parts(&shell_opened.scheme, &shell_opened.host, &shell_opened.rr);
-                if remote_scan_scope_covered(&idx.conn, &uuid, &prefix)? {
+                if !remote_exposed_subtree_unknown(&shell_opened.rr)
+                    && remote_scan_scope_covered(&idx.conn, &uuid, &prefix)?
+                {
                     return Ok(RemoteIndexOutcome::AlreadyCovered { uuid });
                 }
             }
@@ -1471,12 +1480,13 @@ pub(crate) fn remote_scan_unless_covered_with(
         Err(e) => return Err(e),
     };
     let (uuid, _, prefix) = remote_volume_parts(&opened.scheme, &opened.host, &opened.rr);
-    // Without mountinfo a non-root mountpoint cannot prove which subtree it
-    // exposes. Never let rows from an earlier mount generation satisfy a
-    // live scan request; scan again into the same conservative location.
-    let unknown_subtree =
-        opened.rr.mount_root.is_none() && opened.rr.mount.as_deref().is_some_and(|m| m != "/");
-    if !unknown_subtree && remote_scan_scope_covered(&idx.conn, &uuid, &prefix)? {
+    // Without mountinfo the mountpoint cannot prove which subtree it
+    // exposes — not even at `/`. Never let rows from an earlier mount
+    // generation satisfy a live scan request; scan again into the same
+    // conservative location.
+    if !remote_exposed_subtree_unknown(&opened.rr)
+        && remote_scan_scope_covered(&idx.conn, &uuid, &prefix)?
+    {
         return Ok(RemoteIndexOutcome::AlreadyCovered { uuid });
     }
     scan_opened_remote(idx, &opened, progress).map(|s| RemoteIndexOutcome::Indexed(Box::new(s)))
