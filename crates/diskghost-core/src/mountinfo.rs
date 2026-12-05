@@ -6,6 +6,8 @@
 /// One mountinfo path pair.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) struct MountEntry {
+    /// Kernel mount id (mountinfo field 1).
+    pub(crate) id: u64,
     /// Filesystem-relative subtree exposed at `point` (`/` for a whole
     /// filesystem, `/subtree` for a bind of one).
     pub(crate) root: String,
@@ -45,32 +47,16 @@ pub(crate) fn parse(info: &str) -> Vec<MountEntry> {
             if fields.len() < 5 {
                 return None;
             }
+            let id = fields[0].parse().ok()?;
             let root = unescape(fields[3]);
             let point = unescape(fields[4]);
-            (root.starts_with('/') && point.starts_with('/')).then_some(MountEntry { root, point })
+            (root.starts_with('/') && point.starts_with('/')).then_some(MountEntry {
+                id,
+                root,
+                point,
+            })
         })
         .collect()
-}
-
-fn within(path: &str, mount: &str) -> bool {
-    mount == "/" || path == mount || path.starts_with(&format!("{mount}/"))
-}
-
-/// The entry with the longest mountpoint containing `path`.
-pub(crate) fn longest_containing<'e>(
-    entries: &'e [MountEntry],
-    path: &str,
-) -> Option<&'e MountEntry> {
-    // mountinfo is ordered so an overmount/rebind at the same mountpoint
-    // appears after the mount it covers. With equal lengths the later entry
-    // is therefore the effective one.
-    let mut best: Option<&MountEntry> = None;
-    for e in entries.iter().filter(|e| within(path, &e.point)) {
-        if best.is_none_or(|b| e.point.len() >= b.point.len()) {
-            best = Some(e);
-        }
-    }
-    best
 }
 
 /// The exposed subtree root of exactly `mountpoint`.
@@ -82,9 +68,9 @@ pub(crate) fn root_at(info: &str, mountpoint: &str) -> Option<String> {
         .map(|e| e.root)
 }
 
-/// Parse one mountinfo stream and find the entry covering `path`.
-pub(crate) fn covering(info: &str, path: &str) -> Option<MountEntry> {
-    longest_containing(&parse(info), path).cloned()
+/// The entry with exactly this kernel mount id.
+pub(crate) fn by_id(info: &str, id: u64) -> Option<MountEntry> {
+    parse(info).into_iter().find(|e| e.id == id)
 }
 
 #[cfg(test)]
@@ -92,16 +78,16 @@ mod tests {
     use super::*;
 
     #[test]
-    fn mountinfo_paths_are_unescaped_and_longest_wins() {
-        let info = "1 0 0:1 / / rw - ext4 /dev/root rw\n\
-                    2 1 0:2 /sub /mnt/bind rw - tmpfs tmpfs rw\n\
-                    3 1 0:3 / /mnt/my\\040dir rw - tmpfs tmpfs rw\n";
+    fn mountinfo_paths_are_unescaped_and_ids_are_read() {
+        let info = "10 0 0:1 / / rw - ext4 /dev/root rw\n\
+                    20 10 0:2 /sub /mnt/bind rw - tmpfs tmpfs rw\n\
+                    30 10 0:3 / /mnt/my\\040dir rw - tmpfs tmpfs rw\n";
         let entries = parse(info);
+        assert_eq!(entries[1].id, 20);
         assert_eq!(entries[1].root, "/sub");
         assert_eq!(entries[2].point, "/mnt/my dir");
-        let e = covering(info, "/mnt/bind/file").unwrap();
-        assert_eq!((e.root.as_str(), e.point.as_str()), ("/sub", "/mnt/bind"));
         assert_eq!(root_at(info, "/mnt/my dir").as_deref(), Some("/"));
+        assert_eq!(by_id(info, 20).unwrap().point, "/mnt/bind");
     }
 
     #[test]
@@ -109,6 +95,5 @@ mod tests {
         let info = "1 0 0:1 /alpha /mnt rw - tmpfs tmpfs rw\n\
                     2 1 0:1 /beta /mnt rw - tmpfs tmpfs rw\n";
         assert_eq!(root_at(info, "/mnt").as_deref(), Some("/beta"));
-        assert_eq!(covering(info, "/mnt/file").unwrap().root, "/beta");
     }
 }

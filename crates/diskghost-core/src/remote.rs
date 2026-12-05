@@ -843,18 +843,30 @@ fn resolve_root_flavor(x: &dyn RemoteExec, path: &str, flavor: &str) -> io::Resu
         ));
     }
     let out = run(x, &["sh", "-c", RESOLVE_SCRIPT, "sh", path, flavor])?;
-    let text = String::from_utf8(out.stdout)
-        .map_err(|_| io::Error::new(io::ErrorKind::InvalidData, "remote path is not UTF-8"))?;
+    // Root/fs/mount lines must be exact UTF-8. mountinfo may contain raw
+    // non-UTF-8 bytes in unrelated names; those lines are data for a lookup,
+    // not the target path, so decode them lossily rather than rejecting a
+    // valid target.
+    let marker = b"\nmountinfo\n";
+    let marker_at = out.stdout.windows(marker.len()).position(|w| w == marker);
+    let head_len = marker_at.unwrap_or(out.stdout.len());
+    let text = std::str::from_utf8(&out.stdout[..head_len])
+        .map_err(|_| io::Error::new(io::ErrorKind::InvalidData, "remote path is not UTF-8"))?
+        .to_string();
+    let mountinfo_text =
+        marker_at.map(|i| String::from_utf8_lossy(&out.stdout[i + marker.len()..]).into_owned());
     // The answer is line-framed, so a canonical path with a newline in it
     // would come back cut at that newline — a different folder. The script
-    // always prints exactly three lines and the third always starts with
-    // `mount ` or `df `; anything else means the root spilled over lines.
+    // always prints exactly three lines before the sentinel and the third
+    // always starts with `mount ` or `df `; anything else means the root
+    // spilled over lines.
     let all: Vec<&str> = text.lines().collect();
     if out.code == 0
-        && (!all
-            .get(2)
-            .is_some_and(|l| l.starts_with("mount ") || l.starts_with("df "))
-            || all.get(3) != Some(&"mountinfo"))
+        && (marker_at.is_none()
+            || all.len() != 3
+            || !all
+                .get(2)
+                .is_some_and(|l| l.starts_with("mount ") || l.starts_with("df ")))
     {
         return Err(io::Error::new(
             io::ErrorKind::InvalidData,
@@ -896,15 +908,10 @@ fn resolve_root_flavor(x: &dyn RemoteExec, path: &str, flavor: &str) -> io::Resu
             _ => None,
         })
         .filter(|m| is_under(&root, m));
-    // The fourth output line is the sentinel; everything after it is
-    // mountinfo (its paths are octal-escaped, never raw newlines).
-    let info_start = text
-        .find("\nmountinfo\n")
-        .map(|i| i + "\nmountinfo\n".len());
-    let mount_root = info_start.and_then(|start| {
+    let mount_root = mountinfo_text.and_then(|info| {
         mount
             .as_deref()
-            .and_then(|m| crate::mountinfo::root_at(&text[start..], m))
+            .and_then(|m| crate::mountinfo::root_at(&info, m))
     });
     Ok(RemoteRoot {
         root,

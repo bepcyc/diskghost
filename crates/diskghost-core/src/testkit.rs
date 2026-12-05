@@ -469,6 +469,7 @@ pub(crate) struct FakeHost {
     /// Nested mountpoints: mountpoint → (fsid, fstype, exposed root). They let a test
     /// model the boundary `find -xdev` obeys without touching a real mount.
     pub(crate) nested_mounts: Mutex<BTreeMap<String, (String, String, String)>>,
+    pub(crate) mountinfo: AtomicBool,
     pub(crate) files: Mutex<BTreeMap<String, FakeFile>>,
     pub(crate) dirs: Mutex<BTreeSet<String>>,
     pub(crate) down: AtomicBool,
@@ -507,6 +508,7 @@ impl FakeHost {
             fstype: Some("ext2/ext3".into()),
             mount: Some("/".into()),
             nested_mounts: Mutex::new(BTreeMap::new()),
+            mountinfo: AtomicBool::new(true),
             files: Mutex::new(BTreeMap::new()),
             dirs: Mutex::new(["/".to_string(), "/home".into(), "/home/u".into()].into()),
             down: AtomicBool::new(false),
@@ -574,6 +576,11 @@ impl FakeHost {
             panic!("no nested mount at {mount}")
         };
         *root = exposed_root.to_string();
+    }
+
+    pub(crate) fn without_mountinfo_for_test(self) -> FakeHost {
+        self.mountinfo.store(false, Ordering::SeqCst);
+        self
     }
 
     /// The `stat` dialect: `gnu`, `bsd` or `none`.
@@ -799,15 +806,17 @@ impl RemoteExec for FakeHost {
                     (_, None) => "df ".to_string(),
                 };
                 let mut answer = format!("{root}\n{fs}\n{mount}\nmountinfo\n");
-                if let (Some(point), Some(exposed)) = (&mountpoint, &mount_root) {
-                    fn esc(s: &str) -> String {
-                        s.replace('\\', "\\134").replace(' ', "\\040")
+                if self.mountinfo.load(Ordering::SeqCst) {
+                    if let (Some(point), Some(exposed)) = (&mountpoint, &mount_root) {
+                        fn esc(s: &str) -> String {
+                            s.replace('\\', "\\134").replace(' ', "\\040")
+                        }
+                        answer += &format!(
+                            "1 0 0:1 {} {} rw - tmpfs tmpfs rw\n",
+                            esc(exposed),
+                            esc(point)
+                        );
                     }
-                    answer += &format!(
-                        "1 0 0:1 {} {} rw - tmpfs tmpfs rw\n",
-                        esc(exposed),
-                        esc(point)
-                    );
                 }
                 ok(answer.into_bytes())
             }

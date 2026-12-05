@@ -1395,6 +1395,35 @@ fn the_same_remote_inode_is_one_physical_copy_across_subtree_namespaces() {
 }
 
 #[test]
+fn unknown_mountinfo_never_satisfies_live_coverage_by_a_mountpoint_alone() {
+    let e = Estate::new("remote-unknown-subtree-coverage");
+    let h = FakeHost::linux()
+        .with_mount(Some("/storage"))
+        .without_mountinfo_for_test();
+    h.put("/storage/f.bin", b"f", T0);
+    let first = e.add_remote(URL, &h).unwrap();
+    assert_eq!(first.uuid, "ssh://dg-test/a1b2c3d4@mount:%2Fstorage");
+    let finds_before = h.count(|c| c.first().map(String::as_str) == Some("find"));
+    let again = crate::index::remote_scan_unless_covered_with(
+        &e.idx,
+        URL,
+        &h,
+        AgentMode::Never,
+        None,
+        &Progress::default(),
+    )
+    .unwrap();
+    assert!(matches!(
+        again,
+        crate::index::RemoteIndexOutcome::Indexed(_)
+    ));
+    assert_eq!(
+        h.count(|c| c.first().map(String::as_str) == Some("find")),
+        finds_before + 1
+    );
+}
+
+#[test]
 fn a_legacy_fsid_location_is_not_guessed_into_a_subtree_namespace() {
     let e = Estate::new("remote-uuid-legacy-subtree");
     let h = FakeHost::linux()

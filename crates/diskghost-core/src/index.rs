@@ -1471,7 +1471,12 @@ pub(crate) fn remote_scan_unless_covered_with(
         Err(e) => return Err(e),
     };
     let (uuid, _, prefix) = remote_volume_parts(&opened.scheme, &opened.host, &opened.rr);
-    if remote_scan_scope_covered(&idx.conn, &uuid, &prefix)? {
+    // Without mountinfo a non-root mountpoint cannot prove which subtree it
+    // exposes. Never let rows from an earlier mount generation satisfy a
+    // live scan request; scan again into the same conservative location.
+    let unknown_subtree =
+        opened.rr.mount_root.is_none() && opened.rr.mount.as_deref().is_some_and(|m| m != "/");
+    if !unknown_subtree && remote_scan_scope_covered(&idx.conn, &uuid, &prefix)? {
         return Ok(RemoteIndexOutcome::AlreadyCovered { uuid });
     }
     scan_opened_remote(idx, &opened, progress).map(|s| RemoteIndexOutcome::Indexed(Box::new(s)))

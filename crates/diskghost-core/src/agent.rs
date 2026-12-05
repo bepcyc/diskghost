@@ -240,8 +240,37 @@ fn stat_fs(req: &Value, out: &mut dyn Write) -> io::Result<()> {
 #[cfg(target_os = "linux")]
 fn mount_info(path: &Path) -> Option<(PathBuf, Option<String>)> {
     let info = std::fs::read_to_string("/proc/self/mountinfo").ok()?;
-    let entry = crate::mountinfo::covering(&info, path.to_str()?)?;
+    // statx reports the mount that path resolution really reaches. Matching
+    // its id is exact even when an ancestor overmount leaves a now-hidden
+    // child mount with a lexically longer mountpoint in mountinfo.
+    // If the kernel cannot tell the mount id (or the table raced it), stay
+    // unknown rather than guessing a lexically matching hidden mount.
+    let entry = mount_id(path).and_then(|id| crate::mountinfo::by_id(&info, id))?;
     Some((PathBuf::from(entry.point), Some(entry.root)))
+}
+
+#[cfg(target_os = "linux")]
+fn mount_id(path: &Path) -> Option<u64> {
+    use std::os::unix::ffi::OsStrExt;
+    let c = std::ffi::CString::new(path.as_os_str().as_bytes()).ok()?;
+    let mut buf = std::mem::MaybeUninit::<libc::statx>::uninit();
+    // SAFETY: `c` is a valid NUL-terminated path; `buf` is written by the
+    // kernel on success and only read then.
+    let rc = unsafe {
+        libc::statx(
+            libc::AT_FDCWD,
+            c.as_ptr(),
+            0,
+            libc::STATX_BASIC_STATS,
+            buf.as_mut_ptr(),
+        )
+    };
+    if rc != 0 {
+        return None;
+    }
+    // SAFETY: the kernel initialized the plain-old-data statx buffer on rc 0.
+    let stx = unsafe { buf.assume_init() };
+    (stx.stx_mnt_id != 0).then_some(stx.stx_mnt_id)
 }
 
 #[cfg(all(unix, not(target_os = "linux")))]
