@@ -794,8 +794,9 @@ fn algo_class(p: &Phys) -> Option<HashAlgo> {
 /// The filesystem part of a location key: a bind mount or subvolume
 /// (`UUID:/sub`) shares inodes with the whole filesystem (`UUID`).
 pub(crate) fn filesystem_of(uuid: &str) -> &str {
-    // A remote uuid is already one filesystem: `ssh://host/<fs id>`, or
-    // `ssh://host:<folder>` when the host told no usable fs id.
+    // A remote uuid is already one filesystem namespace: `ssh://host/<fs id>`,
+    // its mountpoint-suffixed conservative form, or `ssh://host:<folder>`
+    // when the host told no usable fs id.
     if uuid.starts_with("ssh://") || uuid.starts_with("adb://") || uuid.starts_with("dev:") {
         uuid
     } else {

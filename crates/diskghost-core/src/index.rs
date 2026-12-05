@@ -1325,7 +1325,18 @@ fn remote_volume_parts(
                 .unwrap_or("")
                 .trim_start_matches('/')
                 .to_string();
-            (format!("{scheme}://{host}/{id}"), mount.clone(), prefix)
+            // A bind/subtree mount can expose a different coordinate
+            // namespace while sharing the filesystem id. Treat each
+            // non-root mountpoint as its own conservative remote volume;
+            // `/` keeps the historical uuid form. Scanning an extra
+            // namespace is safe, whereas sharing scan roots across it can
+            // silently omit duplicates and drop rows as wrongly vanished.
+            let uuid = if mount == "/" {
+                format!("{scheme}://{host}/{id}")
+            } else {
+                format!("{scheme}://{host}/{id}@{}", encode_mount_namespace(mount))
+            };
+            (uuid, mount.clone(), prefix)
         }
         _ => (
             format!("{scheme}://{host}:{}", rr.root),
@@ -1333,6 +1344,21 @@ fn remote_volume_parts(
             String::new(),
         ),
     }
+}
+
+/// Percent-encode a mountpoint for the namespace suffix of a remote volume
+/// uuid. The uuid is opaque, but keeping it ASCII makes logs and SQL easy to
+/// inspect.
+fn encode_mount_namespace(mount: &str) -> String {
+    let mut out = String::new();
+    for b in mount.bytes() {
+        if b.is_ascii_alphanumeric() || matches!(b, b'.' | b'_' | b'-') {
+            out.push(b as char);
+        } else {
+            out.push_str(&format!("%{b:02X}"));
+        }
+    }
+    out
 }
 
 /// Whether mountpoint-relative `scan_root` covers mountpoint-relative
@@ -1427,6 +1453,29 @@ pub(crate) fn remote_scan_unless_covered_with(
     // host records nothing, but exact indexed evidence can still be reported.
     // Online targets are always resolved first, so a remount or changed
     // filesystem identity is not hidden by the offline fallback.
+    //
+    // In auto mode first resolve through the read-only shell tier. When that
+    // already proves coverage, the answer needs neither a scan nor the agent
+    // upload. Shell errors other than transport loss do not decide the scan:
+    // the agent tier may still serve the host and is tried below.
+    if mode == crate::remote::AgentMode::Auto {
+        match crate::remote::open_remote(url, x, crate::remote::AgentMode::Never, None) {
+            Ok(shell_opened) => {
+                let (uuid, _, prefix) =
+                    remote_volume_parts(&shell_opened.scheme, &shell_opened.host, &shell_opened.rr);
+                if remote_scan_scope_covered(&idx.conn, &uuid, &prefix)? {
+                    return Ok(RemoteIndexOutcome::AlreadyCovered { uuid });
+                }
+            }
+            Err(e) if remote_transport_unreachable(&e) => {
+                if let Some(uuid) = exact_remote_scan_root(idx, url)? {
+                    return Ok(RemoteIndexOutcome::AlreadyCovered { uuid });
+                }
+                return Err(e);
+            }
+            Err(_) => {}
+        }
+    }
     let opened = match crate::remote::open_remote(url, x, mode, bin) {
         Ok(opened) => opened,
         Err(e) if remote_transport_unreachable(&e) => {
@@ -1495,6 +1544,31 @@ fn scan_opened_remote(
     };
 
     let tx = idx.conn.unchecked_transaction().map_err(db_err)?;
+    // Mount namespaces gained their own uuid suffix after bind/subtree mounts
+    // proved that the bare filesystem id was ambiguous. Move an unmigrated
+    // location forward when its recorded mountpoint is exactly this one; an
+    // overwritten or ambiguous old row is left untouched rather than guessed.
+    if let (Some(id), Some(mount)) = (&rr.fsid, &rr.mount) {
+        if mount != "/" {
+            let legacy = format!("{scheme}://{host}/{id}");
+            if legacy != uuid {
+                let new_exists: bool = tx
+                    .query_row(
+                        "SELECT EXISTS(SELECT 1 FROM locations WHERE uuid = ?1)",
+                        [&uuid],
+                        |r| r.get(0),
+                    )
+                    .map_err(db_err)?;
+                if !new_exists {
+                    tx.execute(
+                        "UPDATE locations SET uuid = ?1                          WHERE uuid = ?2 AND host = ?3 AND root = ?4",
+                        params![uuid, legacy, format!("{scheme}://{host}"), base],
+                    )
+                    .map_err(db_err)?;
+                }
+            }
+        }
+    }
     let loc: i64 = tx
         .query_row(
             "INSERT INTO locations (uuid, host, root, online, last_seen, cow, transport) \

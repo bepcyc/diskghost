@@ -1740,8 +1740,8 @@ mod unix {
         );
         assert!(r["unverifiable"].as_array().unwrap().is_empty(), "{r:#}");
 
-        // Exact coverage is checked before even `adb connect`: an indexed
-        // target remains useful as estate-wide evidence when the device is away.
+        // When `adb connect` fails, exact recorded coverage still uses the
+        // indexed target as estate-wide evidence while the device is away.
         std::fs::write(d.join("adb-down"), b"").unwrap();
         let out = remote_cmd(
             &d,

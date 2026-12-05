@@ -45,14 +45,19 @@
 //!
 //! # The location
 //!
-//! Like a local volume, a remote location is a *filesystem*, not a folder:
-//! uuid `ssh://host/<fs id>`, `root` = the remote mountpoint, file paths
-//! relative to it, and the folder given recorded as a scan root relative to
-//! the mountpoint (`''` = the mountpoint itself). Two folders of one remote
-//! filesystem fill one location, and a rescan of one folder only drops
-//! vanished rows below that folder. When the host tells no fs id, or no
-//! mountpoint that is a path prefix of the folder, the fs id is not used:
-//! the uuid is `ssh://host:<folder>`, `root` = the folder, scan root `''`.
+//! Like a local volume, a remote location is a filesystem *namespace*, not
+//! merely a folder: uuid `ssh://host/<fs id>` for the root mount, or
+//! `ssh://host/<fs id>@<escaped mountpoint>` for another mountpoint. The
+//! suffix is deliberate conservatism: a bind/subtree mount may share the
+//! filesystem id while exposing a different path namespace, and scan roots
+//! are relative to their mountpoint. `root` = the remote mountpoint, file
+//! paths relative to it, and the folder given recorded as a scan root
+//! relative to the mountpoint (`''` = the mountpoint itself). Two folders
+//! below the same mountpoint fill one location, and a rescan of one folder
+//! only drops vanished rows below that folder. When the host tells no fs id,
+//! or no mountpoint that is a path prefix of the folder, the fs id is not
+//! used: the uuid is `ssh://host:<folder>`, `root` = the folder, scan root
+//! `''`.
 //! 3. [`enum_remote`]: GNU `find ROOT -xdev -type f -printf
 //!    '%s\t%T@\t%i\t%p\0'` — one call for the whole tree. Without `-printf`:
 //!    `find ROOT -xdev -type f -print0`, then `stat` in batches of

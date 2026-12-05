@@ -233,9 +233,52 @@ fn stat_fs(req: &Value, out: &mut dyn Write) -> io::Result<()> {
     )
 }
 
-/// The topmost ancestor of `path` (canonical) on the same device — what
-/// GNU `stat -c %m` prints.
-#[cfg(unix)]
+/// The mountpoint covering `path`, as GNU `stat -c %m` prints it. Read
+/// mountinfo rather than climbing same-device ancestors: a bind mount inside
+/// the same filesystem shares the device but is still another mountpoint.
+#[cfg(target_os = "linux")]
+fn mount_point(path: &Path) -> Option<PathBuf> {
+    let info = std::fs::read_to_string("/proc/self/mountinfo").ok()?;
+    let path = path.to_str()?;
+    let mut best: Option<(usize, PathBuf)> = None;
+    for line in info.lines() {
+        let fields: Vec<&str> = line.split_whitespace().collect();
+        let Some(mount) = fields.get(4).map(|m| unescape_mountinfo(m)) else {
+            continue;
+        };
+        if (mount == "/" || path == mount || path.starts_with(&format!("{mount}/")))
+            && best.as_ref().is_none_or(|(n, _)| mount.len() > *n)
+        {
+            best = Some((mount.len(), PathBuf::from(mount)));
+        }
+    }
+    best.map(|(_, m)| m)
+}
+
+/// mountinfo octal-escapes space, tab, newline and backslash as `\040` etc.
+#[cfg(target_os = "linux")]
+fn unescape_mountinfo(s: &str) -> String {
+    let b = s.as_bytes();
+    let mut out = Vec::with_capacity(b.len());
+    let mut i = 0;
+    while i < b.len() {
+        if b[i] == b'\\' && i + 3 < b.len() {
+            let oct = &s[i + 1..i + 4];
+            if oct.bytes().all(|c| matches!(c, b'0'..=b'7')) {
+                if let Ok(n) = u8::from_str_radix(oct, 8) {
+                    out.push(n);
+                    i += 4;
+                    continue;
+                }
+            }
+        }
+        out.push(b[i]);
+        i += 1;
+    }
+    String::from_utf8_lossy(&out).into_owned()
+}
+
+#[cfg(all(unix, not(target_os = "linux")))]
 fn mount_point(path: &Path) -> Option<PathBuf> {
     use std::os::unix::fs::MetadataExt;
     let dev = std::fs::metadata(path).ok()?.dev();

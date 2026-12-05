@@ -979,14 +979,14 @@ fn location_count(e: &Estate) -> i64 {
 }
 
 #[test]
-fn two_folders_of_one_remote_filesystem_share_one_location_like_a_volume() {
+fn two_folders_below_one_mountpoint_share_one_conservative_remote_volume() {
     let e = Estate::new("remote-two-folders");
     let h = FakeHost::linux().with_mount(Some("/storage"));
     h.put("/storage/a/x", &content(1), T0);
     h.put("/storage/b/y", &content(1), T0);
     let sa = e.add_remote("ssh://dg-test//storage/a", &h).unwrap();
     let sb = e.add_remote("ssh://dg-test//storage/b", &h).unwrap();
-    let uuid = "ssh://dg-test/a1b2c3d4";
+    let uuid = "ssh://dg-test/a1b2c3d4@%2Fstorage";
     assert_eq!((sa.uuid.as_str(), sb.uuid.as_str()), (uuid, uuid));
     assert_eq!(sb.root, PathBuf::from("/storage"));
     assert_eq!(location_count(&e), 1);
@@ -1032,10 +1032,11 @@ fn unless_covered_respects_a_nested_remote_mount_and_exact_offline_roots() {
     // `/dev` is one filesystem. Its `find -xdev` scan cannot enter the
     // tmpfs mounted at `/dev/shm`, however closely the paths nest.
     let outer = e.add_remote("ssh://dg-test//dev/parent", &h).unwrap();
-    assert_eq!(outer.uuid, UUID);
-    assert_eq!(scan_roots_of(&e, UUID), ["parent"]);
+    let dev_uuid = "ssh://dg-test/a1b2c3d4@%2Fdev";
+    assert_eq!(outer.uuid, dev_uuid);
+    assert_eq!(scan_roots_of(&e, dev_uuid), ["parent"]);
     assert_eq!(
-        remote_rows(&e, UUID)
+        remote_rows(&e, dev_uuid)
             .iter()
             .map(|row| row.0.as_str())
             .collect::<Vec<_>>(),
@@ -1056,13 +1057,30 @@ fn unless_covered_respects_a_nested_remote_mount_and_exact_offline_roots() {
     .unwrap();
     assert!(matches!(
         child,
-        crate::index::RemoteIndexOutcome::AlreadyCovered { ref uuid } if uuid == UUID
+        crate::index::RemoteIndexOutcome::AlreadyCovered { ref uuid } if uuid == dev_uuid
     ));
     assert_eq!(
         h.count(|c| c.first().map(String::as_str) == Some("find")),
         finds_before,
         "covered same-filesystem descendant was scanned again"
     );
+
+    // Auto mode proves the same coverage through the read-only shell tier
+    // first. It must not upload an agent when no scan is needed.
+    let covered_auto = crate::index::remote_scan_unless_covered_with(
+        &e.idx,
+        "ssh://dg-test//dev/parent/sub",
+        &h,
+        AgentMode::Auto,
+        Some(&test_bin()),
+        &Progress::default(),
+    )
+    .unwrap();
+    assert!(matches!(
+        covered_auto,
+        crate::index::RemoteIndexOutcome::AlreadyCovered { ref uuid } if uuid == dev_uuid
+    ));
+    assert_eq!(h.count(|c| kind(c) == "upload"), 0);
 
     // The nested tmpfs target is not covered by the `/dev/parent` scan
     // root: the first conditional scan must really scan it as another
@@ -1077,7 +1095,7 @@ fn unless_covered_respects_a_nested_remote_mount_and_exact_offline_roots() {
         &Progress::default(),
     )
     .unwrap();
-    let nested_uuid = "ssh://dg-test/beefc0de";
+    let nested_uuid = "ssh://dg-test/beefc0de@%2Fdev%2Fshm";
     match first {
         crate::index::RemoteIndexOutcome::Indexed(scan) => {
             assert_eq!(scan.uuid, nested_uuid);
@@ -1213,14 +1231,76 @@ fn a_tiny_remote_scan_in_a_large_location_does_not_scan_the_backlog() {
 }
 
 #[test]
-fn a_gnu_host_uuid_is_exactly_host_and_filesystem_id() {
+fn a_gnu_host_uuid_names_the_mountpoint_namespace_conservatively() {
     let e = Estate::new("remote-uuid-gnu");
     let h = FakeHost::linux().with_mount(Some("/storage"));
     h.put("/storage/f.bin", b"f", T0);
     let s = e.add_remote(URL, &h).unwrap();
-    assert_eq!(s.uuid, "ssh://dg-test/a1b2c3d4");
-    assert_eq!(scan_roots_of(&e, "ssh://dg-test/a1b2c3d4"), [""]);
-    assert_eq!(remote_rows(&e, "ssh://dg-test/a1b2c3d4")[0].0, "f.bin");
+    let uuid = "ssh://dg-test/a1b2c3d4@%2Fstorage";
+    assert_eq!(s.uuid, uuid);
+    assert_eq!(scan_roots_of(&e, uuid), [""]);
+    assert_eq!(remote_rows(&e, uuid)[0].0, "f.bin");
+}
+
+#[test]
+fn the_same_filesystem_id_at_another_mountpoint_is_not_coverage() {
+    let e = Estate::new("remote-bind-namespace");
+    // The same fsid at two mountpoints is how a bind/subtree mount appears.
+    // Scan roots are relative to their mountpoint, so sharing one location
+    // would compare paths in two different coordinate namespaces.
+    let h = FakeHost::linux()
+        .with_mount(Some("/full"))
+        .with_nested_mount_same_fsid_for_test("/home");
+    h.put("/home/u/shared.bin", &content(1), T0);
+    h.put("/full/other/shared.bin", &content(1), T0);
+    let first = e.add_remote("ssh://dg-test//home/u", &h).unwrap();
+    assert_eq!(first.uuid, "ssh://dg-test/a1b2c3d4@%2Fhome");
+    let outcome = crate::index::remote_scan_unless_covered_with(
+        &e.idx,
+        "ssh://dg-test//full/other",
+        &h,
+        AgentMode::Never,
+        None,
+        &Progress::default(),
+    )
+    .unwrap();
+    match outcome {
+        crate::index::RemoteIndexOutcome::Indexed(scan) => {
+            assert_eq!(scan.uuid, "ssh://dg-test/a1b2c3d4@%2Ffull")
+        }
+        crate::index::RemoteIndexOutcome::AlreadyCovered { uuid } => {
+            panic!("another mount namespace was wrongly covered by {uuid}")
+        }
+    }
+    assert_eq!(location_count(&e), 2);
+}
+
+#[test]
+fn a_legacy_fsid_location_migrates_to_its_mountpoint_namespace() {
+    let e = Estate::new("remote-uuid-migration");
+    let h = FakeHost::linux().with_mount(Some("/storage"));
+    h.put("/storage/f.bin", b"f", T0);
+    e.idx
+        .conn
+        .execute(
+            "INSERT INTO locations (uuid, host, root, online)              VALUES ('ssh://dg-test/a1b2c3d4', 'ssh://dg-test', '/storage', 1)",
+            [],
+        )
+        .unwrap();
+    let s = e.add_remote(URL, &h).unwrap();
+    let uuid = "ssh://dg-test/a1b2c3d4@%2Fstorage";
+    assert_eq!(s.uuid, uuid);
+    assert_eq!(scan_roots_of(&e, uuid), [""]);
+    let legacy_exists: i64 = e
+        .idx
+        .conn
+        .query_row(
+            "SELECT COUNT(*) FROM locations WHERE uuid = 'ssh://dg-test/a1b2c3d4'",
+            [],
+            |r| r.get(0),
+        )
+        .unwrap();
+    assert_eq!(legacy_exists, 0);
 }
 
 #[test]

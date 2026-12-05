@@ -547,6 +547,16 @@ impl FakeHost {
         self
     }
 
+    /// Add a mountpoint exposing another subtree of the same filesystem id,
+    /// as a bind mount does. This is test-only because production never
+    /// assumes mountpoints are interchangeable.
+    pub(crate) fn with_nested_mount_same_fsid_for_test(mut self, mount: &str) -> FakeHost {
+        let fsid = self.fsid.clone().unwrap_or_else(|| "a1b2c3d4".into());
+        self.nested_mounts
+            .insert(mount.to_string(), (fsid, "tmpfs".into()));
+        self
+    }
+
     /// The `stat` dialect: `gnu`, `bsd` or `none`.
     pub(crate) fn with_stat(mut self, stat: &'static str) -> FakeHost {
         self.stat = stat;
