@@ -14,14 +14,15 @@
 //! call that changes a file (a test checks its source), and the program
 //! opens no index, cache or config before serving.
 //!
-//! # Protocol (`"v": 1`)
+//! # Protocol (`"v": 2`)
 //!
 //! | request | frames |
 //! |---|---|
-//! | `{"v":1,"op":"hello"}` | `{"v":1,"agent":"diskghost","ver":..,"os":..,"arch":..,"blake3":true}` |
+//! | `{"v":2,"op":"hello"}` | `{"v":2,"agent":"diskghost","ver":..,"os":..,"arch":..,"blake3":true}` |
 //! | `{"op":"enumerate","root":"/abs","xdev":true}` | `{"f":{"p":<rel>,"s":<size>,"m":<mtime_ns>,"d":<dev>,"i":<ino>}}`… `{"skip":{"p":<lossy>,"why":..}}`… then `{"end":{"n":<files>,"complete":<bool>,"skipped":<n>}}` |
 //! | `{"op":"stat_fs","root":<path>}` | `{"fs":{"root":<canonical>,"id":<hex or null>,"mount":<path or null>,"mount_root":<encoded namespace path or null>,"cow":<bool>,"rotational":<bool>}}` |
 //! | `{"op":"hash","paths":[..],"sample":<bool>}` | `{"h":{"p":..,"full":<blake3 hex or null>,"sample":<blake3 hex or null>,"err":<null or msg>}}` per path, then `{"end":{"n":..}}` |
+//! | `{"op":"stat","paths":[..]}` | `{"s":{"p":..,"s":<size>,"m":<mtime_ns>,"d":<dev>,"i":<ino>,"dir":<bool>,"err":<null or msg>}}` per path, then `{"end":{"n":..}}` |
 //!
 //! Any failure of a request is one `{"error":{"code":..,"msg":..}}` frame
 //! (`version`, `bad_request`, `unknown_op`, `not_found`); the agent keeps
@@ -52,7 +53,7 @@ use crate::index_report::{hash_plan, in_order, HashItem};
 use crate::{Options, Progress};
 
 /// Protocol version (`"v"`).
-pub const PROTOCOL: u64 = 1;
+pub const PROTOCOL: u64 = 2;
 
 /// Answer every request line of `input` on `out` until EOF. Only an I/O
 /// error on `out` ends it early.
@@ -100,6 +101,7 @@ fn handle(line: &str, out: &mut dyn Write) -> io::Result<()> {
         Some("hello") => emit(out, &hello()),
         Some("enumerate") => enumerate(&req, out),
         Some("stat_fs") => stat_fs(&req, out),
+        Some("stat") => stat_paths(&req, out),
         Some("hash") => hash(&req, out),
         Some(op) => emit(out, &error("unknown_op", format!("unknown op {op:?}"))),
         None => emit(out, &error("bad_request", "no \"op\"")),
@@ -206,6 +208,43 @@ fn enumerate(req: &Value, out: &mut dyn Write) -> io::Result<()> {
         out,
         &json!({"end": {"n": n, "complete": complete, "skipped": skipped}}),
     )
+}
+
+/// Stat every absolute path of a `stat` request. Unlike `enumerate`, this
+/// does not descend: it is the small evidence probe coordinate repair uses
+/// when it must distinguish two possible meanings of one old index row.
+fn stat_paths(req: &Value, out: &mut dyn Write) -> io::Result<()> {
+    let paths = match req.get("paths").and_then(Value::as_array) {
+        Some(paths) => paths,
+        None => return emit(out, &error("bad_request", "no \"paths\"")),
+    };
+    let mut n = 0u64;
+    for value in paths {
+        let Some(path) = value.as_str() else {
+            return emit(
+                out,
+                &error("bad_request", "every \"paths\" item is a string"),
+            );
+        };
+        if !path.starts_with('/') {
+            return emit(
+                out,
+                &error("bad_request", "every \"paths\" item must be absolute"),
+            );
+        }
+        let frame = match std::fs::symlink_metadata(path) {
+            Ok(meta) => {
+                let st = crate::index::stat_of(&meta);
+                n += 1;
+                json!({"s": {"p": path, "s": st.size, "m": st.mtime_ns,
+                             "d": st.dev, "i": st.ino, "dir": meta.is_dir(), "err": null}})
+            }
+            Err(e) => json!({"s": {"p": path, "s": null, "m": null,
+                                   "d": null, "i": null, "dir": null, "err": e.to_string()}}),
+        };
+        emit(out, &frame)?;
+    }
+    emit(out, &json!({"end": {"n": n}}))
 }
 
 fn stat_fs(req: &Value, out: &mut dyn Write) -> io::Result<()> {

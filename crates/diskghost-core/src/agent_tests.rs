@@ -30,7 +30,7 @@ fn code(frame: &Value) -> &str {
 
 #[test]
 fn hello_answers_the_handshake() {
-    let out = talk(&[json!({"v": 1, "op": "hello"})]);
+    let out = talk(&[json!({"v": PROTOCOL, "op": "hello"})]);
     assert_eq!(out.len(), 1);
     let h = &out[0];
     assert_eq!(h["v"], PROTOCOL);
@@ -44,12 +44,12 @@ fn hello_answers_the_handshake() {
 #[test]
 fn a_version_mismatch_unknown_op_and_garbage_are_error_frames_not_aborts() {
     let out = talk_raw(&[
-        r#"{"v":2,"op":"hello"}"#,
+        r#"{"v":1,"op":"hello"}"#,
         r#"{"op":"delete","paths":["/x"]}"#,
         r#"{"op":"unlink"}"#,
         r#"{"op":"write"}"#,
         "this is not json",
-        r#"{"v":1,"op":"hello"}"#,
+        r#"{"v":2,"op":"hello"}"#,
     ]);
     assert_eq!(out.len(), 6, "{out:#?}");
     assert_eq!(code(&out[0]), "version");
@@ -64,9 +64,9 @@ fn a_version_mismatch_unknown_op_and_garbage_are_error_frames_not_aborts() {
 #[test]
 fn requests_are_independent_and_answered_in_order() {
     let out = talk(&[
-        json!({"v": 1, "op": "hello"}),
+        json!({"v": PROTOCOL, "op": "hello"}),
         json!({"op": "nope"}),
-        json!({"v": 1, "op": "hello"}),
+        json!({"v": PROTOCOL, "op": "hello"}),
     ]);
     assert_eq!(out.len(), 3);
     assert_eq!(out[0]["agent"], "diskghost");
@@ -220,6 +220,41 @@ mod unix {
         let out = talk(&[json!({"op": "hash", "paths": [s(&a)], "sample": false})]);
         assert!(out[0]["h"]["sample"].is_null(), "{out:#?}");
         assert_eq!(out.last().unwrap()["end"]["n"], 1);
+    }
+
+    #[test]
+    fn stat_reports_file_directory_and_missing_paths_in_order() {
+        use std::os::unix::fs::MetadataExt;
+        let (_e, root) = fixture("agent-stat");
+        let file = root.join("small.txt");
+        let missing = root.join("missing.bin");
+        let s = |p: &Path| p.to_str().unwrap().to_string();
+        let out = talk(&[json!({
+            "op": "stat",
+            "paths": [s(&file), s(&missing), s(&root)]
+        })]);
+        let frames: Vec<&Value> = out.iter().filter_map(|f| f.get("s")).collect();
+        assert_eq!(frames.len(), 3, "{out:#?}");
+        let meta = std::fs::symlink_metadata(&file).unwrap();
+        assert_eq!(frames[0]["p"], s(&file));
+        assert_eq!(frames[0]["s"], meta.len());
+        assert_eq!(frames[0]["m"], crate::walk::modified_ns(&meta));
+        assert_eq!(frames[0]["d"], meta.dev());
+        assert_eq!(frames[0]["i"], meta.ino());
+        assert_eq!(frames[0]["dir"], false);
+        assert!(frames[0]["err"].is_null());
+        assert_eq!(frames[1]["p"], s(&missing));
+        assert!(frames[1]["err"].is_string());
+        assert_eq!(frames[2]["p"], s(&root));
+        assert_eq!(frames[2]["dir"], true);
+        assert_eq!(out.last().unwrap()["end"]["n"], 2, "missing is not counted");
+    }
+
+    #[test]
+    fn stat_rejects_relative_paths_as_bad_request() {
+        let out = talk(&[json!({"op": "stat", "paths": ["relative/file"]})]);
+        assert_eq!(out.len(), 1);
+        assert_eq!(code(&out[0]), "bad_request");
     }
 
     #[test]

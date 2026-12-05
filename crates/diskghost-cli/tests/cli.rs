@@ -1378,7 +1378,7 @@ mod unix {
         let a = root.join("a.bin");
         let req = format!(
             "{}\n{}\n{}\nnot json\n{}\n",
-            r#"{"v":1,"op":"hello"}"#,
+            serde_json::json!({"v": diskghost_core::agent::PROTOCOL, "op": "hello"}),
             serde_json::json!({"op": "enumerate", "root": root}),
             serde_json::json!({"op": "hash", "paths": [a, root.join("gone")], "sample": false}),
             r#"{"op":"stat_fs","root":"/"}"#,

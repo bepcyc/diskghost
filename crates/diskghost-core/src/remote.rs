@@ -727,7 +727,8 @@ cat /proc/self/mountinfo 2>/dev/null || true
 /// record per path, empty when it cannot be stat'ed.
 pub const STAT_SCRIPT: &str = r#"fl=$1; shift
 for f do
-  if [ "$fl" = gnu ]; then s=$(stat -c '%s %Y %d %i' -- "$f" 2>/dev/null) || s=
+  if [ -d "$f" ]; then s=
+  elif [ "$fl" = gnu ]; then s=$(stat -c '%s %Y %d %i' -- "$f" 2>/dev/null) || s=
   else s=$(stat -f '%z %m %d %i' -- "$f" 2>/dev/null) || s=; fi
   printf '%s\0' "$s"
 done
@@ -1206,6 +1207,65 @@ impl PrintfProgress {
         self.pending.drain(..done);
         progress.set_counts(self.files, self.bytes);
     }
+}
+
+/// Metadata of absolute remote paths through the shell tier, aligned with
+/// the input. Shell-unsafe paths and paths `stat` cannot read stay `None`.
+fn stat_remote_paths(
+    x: &dyn RemoteExec,
+    caps: &Capabilities,
+    paths: &[String],
+) -> io::Result<Vec<Option<RemotePathStat>>> {
+    let flavor = match caps.stat {
+        StatFlavor::Gnu => "gnu",
+        StatFlavor::Bsd => "bsd",
+        StatFlavor::None => return Ok(vec![None; paths.len()]),
+    };
+    let mut out = vec![None; paths.len()];
+    let mut groups: Vec<Vec<usize>> = Vec::new();
+    let mut current: Vec<usize> = Vec::new();
+    let mut bytes = 0usize;
+    for (i, path) in paths.iter().enumerate() {
+        if !shell_safe(path) {
+            continue;
+        }
+        let n = shell_quote(path).len() + 1;
+        if !current.is_empty() && (current.len() == BATCH || bytes + n > BATCH_BYTES) {
+            groups.push(std::mem::take(&mut current));
+            bytes = 0;
+        }
+        current.push(i);
+        bytes += n;
+    }
+    if !current.is_empty() {
+        groups.push(current);
+    }
+    for group in groups {
+        let mut argv = vec!["sh", "-c", STAT_SCRIPT, "sh", flavor];
+        argv.extend(group.iter().map(|&i| paths[i].as_str()));
+        let answer = run(x, &argv)?;
+        let recs = records(&answer.stdout);
+        if recs.len() != group.len() {
+            continue;
+        }
+        for (rec, &i) in recs.iter().zip(&group) {
+            let nums: Vec<u64> = std::str::from_utf8(rec)
+                .unwrap_or("")
+                .split_whitespace()
+                .filter_map(|w| w.parse().ok())
+                .collect();
+            if let [size, secs, dev, ino] = nums.as_slice() {
+                out[i] = Some(RemotePathStat {
+                    size: *size,
+                    mtime_secs: *secs,
+                    dev: *dev,
+                    ino: *ino,
+                    is_dir: false,
+                });
+            }
+        }
+    }
+    Ok(out)
 }
 
 /// Fill `dev` for a `find -printf` host whose format cannot report `%D`
@@ -2044,6 +2104,17 @@ pub struct AgentFs {
     pub rotational: bool,
 }
 
+/// Metadata evidence for one remote path, with mtime precision limited to
+/// whole seconds because the shell fallback cannot portably offer more.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) struct RemotePathStat {
+    pub(crate) size: u64,
+    pub(crate) mtime_secs: u64,
+    pub(crate) dev: u64,
+    pub(crate) ino: u64,
+    pub(crate) is_dir: bool,
+}
+
 /// The agent's answer to `hello`.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Hello {
@@ -2154,6 +2225,49 @@ impl AgentExec<'_> {
             os: s("os"),
             arch: s("arch"),
         })
+    }
+
+    /// Metadata of each absolute path, aligned with the input; `None` is
+    /// missing, unreadable, or malformed evidence rather than a transport failure.
+    pub(crate) fn stat_paths(&self, paths: &[String]) -> io::Result<Vec<Option<RemotePathStat>>> {
+        let reqs: Vec<serde_json::Value> = paths
+            .chunks(AGENT_HASH_BATCH)
+            .map(|c| serde_json::json!({"op": "stat", "paths": c}))
+            .collect();
+        let frames = self.request(&reqs)?;
+        let mut by_path: std::collections::HashMap<String, RemotePathStat> =
+            std::collections::HashMap::new();
+        for fr in &frames {
+            if let Some(e) = agent_error(fr) {
+                return Err(e);
+            }
+            let s = &fr["s"];
+            if s["err"].is_null() {
+                let (Some(p), Some(size), Some(mtime_ns), Some(dev), Some(ino)) = (
+                    s["p"].as_str(),
+                    s["s"].as_u64(),
+                    s["m"].as_u64(),
+                    s["d"].as_u64(),
+                    s["i"].as_u64(),
+                ) else {
+                    continue;
+                };
+                by_path.insert(
+                    p.to_string(),
+                    RemotePathStat {
+                        size,
+                        mtime_secs: mtime_ns / 1_000_000_000,
+                        dev,
+                        ino,
+                        is_dir: s["dir"] == true,
+                    },
+                );
+            }
+        }
+        Ok(paths
+            .iter()
+            .map(|p| by_path.get(p.as_str()).copied())
+            .collect())
     }
 
     /// `stat_fs` of `path` (relative paths: to the remote home).
@@ -2451,6 +2565,20 @@ pub(crate) struct Opened<'a> {
     pub(crate) agent_note: Option<String>,
 }
 
+/// What live statfs evidence proves about an inner filesystem-identity
+/// boundary. `Unknown` is deliberately distinct from `NoInner`: absence of
+/// proof must never be treated as proof of absence.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) enum IdentityBoundary {
+    /// The scan target and its mountpoint have the same filesystem identity.
+    NoInner,
+    /// The innermost identity boundary containing the scan target, strictly
+    /// inside the visible mountpoint.
+    Inner(String),
+    /// The transport could not prove the boundary either way.
+    Unknown,
+}
+
 impl Opened<'_> {
     /// `agent` or `shell`.
     pub(crate) fn transport(&self) -> &'static str {
@@ -2482,24 +2610,24 @@ impl Opened<'_> {
     /// GNU-stat shell scanner mistook that boundary for the mountpoint and
     /// wrote rows relative to it. A same-id remount has no such boundary and
     /// its mountpoint-relative rows must never be rewritten.
-    pub(crate) fn identity_boundary(&self) -> io::Result<Option<String>> {
+    pub(crate) fn identity_boundary(&self) -> io::Result<IdentityBoundary> {
         let Some(target_id) = self.rr.fsid.as_deref() else {
-            return Ok(None);
+            return Ok(IdentityBoundary::Unknown);
         };
         let Some(mount) = self.rr.mount.as_deref() else {
-            return Ok(None);
+            return Ok(IdentityBoundary::Unknown);
         };
         if !is_under(&self.rr.root, mount) {
-            return Ok(None);
+            return Ok(IdentityBoundary::Unknown);
         }
         // Most scan targets are in the same identity as their mountpoint:
         // one stat proves that there is no inner boundary and avoids walking
         // every component of a deep scan target.
         let Some(mount_id) = self.identity_at(mount)? else {
-            return Ok(None);
+            return Ok(IdentityBoundary::Unknown);
         };
         if mount_id == target_id {
-            return Ok(None);
+            return Ok(IdentityBoundary::NoInner);
         }
         let mut boundary = self.rr.root.clone();
         let mut cur = self.rr.root.clone();
@@ -2513,7 +2641,7 @@ impl Opened<'_> {
             let Some(parent_id) = self.identity_at(&parent)? else {
                 // Without proof that the parent is another identity there is
                 // no safe coordinate rewrite.
-                return Ok(None);
+                return Ok(IdentityBoundary::Unknown);
             };
             if parent_id == target_id {
                 boundary = parent.clone();
@@ -2523,9 +2651,43 @@ impl Opened<'_> {
             }
         }
         if boundary == mount {
-            Ok(None)
+            // The target and mount identities already disagreed above, so
+            // reaching the mount as the boundary means the filesystem changed
+            // while it was being measured. That is no coordinate proof.
+            Ok(IdentityBoundary::Unknown)
         } else {
-            Ok(Some(boundary))
+            Ok(IdentityBoundary::Inner(boundary))
+        }
+    }
+
+    /// Metadata of absolute paths, aligned with the input. `None` means
+    /// no usable evidence; it is deliberately not proof of absence.
+    pub(crate) fn stat_paths(&self, paths: &[String]) -> io::Result<Vec<Option<RemotePathStat>>> {
+        match &self.tier {
+            Tier::Agent(a) => a.stat_paths(paths),
+            Tier::Shell(c) => stat_remote_paths(self.x, c, paths),
+        }
+    }
+
+    /// Whether an absolute remote path is a directory. `None` means the
+    /// transport cannot answer safely (for example a shell-unsafe path).
+    pub(crate) fn is_dir(&self, path: &str) -> io::Result<Option<bool>> {
+        match &self.tier {
+            Tier::Agent(a) => Ok(a
+                .stat_paths(&[path.to_string()])?
+                .first()
+                .map(|st| st.is_some_and(|st| st.is_dir))),
+            Tier::Shell(_) => {
+                if !shell_safe(path) {
+                    return Ok(None);
+                }
+                let out = run(self.x, &["test", "-d", path])?;
+                match out.code {
+                    0 => Ok(Some(true)),
+                    1 => Ok(Some(false)),
+                    _ => Ok(None),
+                }
+            }
         }
     }
 

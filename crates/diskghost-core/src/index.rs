@@ -12,7 +12,7 @@
 //! disk fills one location, and each scan only answers for the subtree it
 //! walked.
 //!
-//! # Schema (version 10, `PRAGMA user_version`)
+//! # Schema (version 11, `PRAGMA user_version`)
 //!
 //! ```sql
 //! meta      (key TEXT PRIMARY KEY, value INTEGER NOT NULL)
@@ -44,11 +44,14 @@
 //!            racy INTEGER, -- v6: mtime within RACY_WINDOW_NS of the scan
 //!                          -- that recorded it: re-read at the next scan
 //!            ctime_ns INTEGER, -- v7: inode change time; NULL = unknown
+//!            coordinate_version INTEGER, -- v11: 0 = unknown pre-mountinfo
+//!                          -- remote coordinate generation; 1 = mountpoint-relative
 //!            PRIMARY KEY (location_id, path)) WITHOUT ROWID
 //! INDEX files_size ON files(size); INDEX files_full ON files(full)
 //! scan_roots (location_id → locations(id) ON DELETE CASCADE,  -- v3
 //!            path TEXT,                   -- relative to locations.root;
 //!                                         -- '' = the mountpoint itself
+//!            coordinate_version INTEGER,  -- v11: as files.coordinate_version
 //!            UNIQUE (location_id, path))
 //! ```
 //!
@@ -101,7 +104,10 @@ use crate::walk::{walk, MountEntry};
 use crate::{phase, Options, Progress};
 
 /// Schema version this build reads and writes.
-pub(crate) const SCHEMA_VERSION: i64 = 10;
+pub(crate) const SCHEMA_VERSION: i64 = 11;
+
+/// Coordinate generation written and validated by mountinfo-aware scanners.
+const COORDINATE_VERSION_CURRENT: i64 = 1;
 
 /// Version 0 → 1. Each later migration is one more entry; never edit one
 /// that has shipped.
@@ -226,6 +232,19 @@ ALTER TABLE locations ADD COLUMN inode_ref_subvol TEXT;
     r"
 ALTER TABLE files ADD COLUMN md5 BLOB CHECK (md5 IS NULL OR length(md5) = 16);
 ALTER TABLE files ADD COLUMN sha1 BLOB CHECK (sha1 IS NULL OR length(sha1) = 20);
+",
+    // v11: coordinate provenance. Rows written before mountinfo-aware remote
+    // resolution may be relative either to the real mountpoint or to a btrfs
+    // st_dev boundary that GNU stat once mistook for it; their text alone
+    // cannot say which. Zero means that unknown generation. One means the
+    // row is mountpoint-relative because a coordinate-aware scan wrote it or
+    // live filesystem evidence proved it. The columns are additive metadata;
+    // they never change what bytes a digest proves.
+    r"
+ALTER TABLE scan_roots ADD COLUMN coordinate_version INTEGER NOT NULL DEFAULT 0
+    CHECK (coordinate_version IN (0, 1));
+ALTER TABLE files ADD COLUMN coordinate_version INTEGER NOT NULL DEFAULT 0
+    CHECK (coordinate_version IN (0, 1));
 ",
 ];
 
@@ -1382,83 +1401,375 @@ fn remote_coordinate_rebase_prefix(
     Ok(Some(prefix.to_string()))
 }
 
-/// Whether a mountpoint-relative coordinate is already inside the identity
-/// boundary prefix.
-fn coordinate_within_prefix(path: &str, prefix: &str) -> bool {
-    path == prefix
-        || path
-            .strip_prefix(prefix)
-            .is_some_and(|rest| rest.starts_with('/'))
+/// Scan roots with their coordinate provenance generation.
+fn scan_root_rows(conn: &Connection, id: i64) -> io::Result<Vec<(String, i64)>> {
+    let mut st = conn
+        .prepare_cached(
+            "SELECT path, coordinate_version FROM scan_roots WHERE location_id = ?1 ORDER BY path",
+        )
+        .map_err(db_err)?;
+    let rows = st
+        .query_map([id], |r| Ok((r.get(0)?, r.get(1)?)))
+        .map_err(db_err)?;
+    rows.collect::<Result<_, _>>().map_err(db_err)
 }
 
-/// Normalize scan roots and file rows into coordinates relative to the real
-/// mountpoint. Rows already under the boundary prefix are correct and left
-/// untouched; rows outside it are legacy boundary-relative coordinates and
-/// are moved under it. A mixed database can therefore contain both forms at
-/// once. Scan roots are deduplicated after the transformation. File rows that
-/// collide with an already-correct row describe the same logical path: digest
-/// evidence is merged when the inode metadata proves the same file state, and
-/// the duplicate legacy row is then removed instead of violating the primary
-/// key or leaving a phantom coordinate behind.
-fn rebase_remote_coordinate_rows(
-    tx: &rusqlite::Transaction<'_>,
+/// Whether this location still has scan roots or file rows whose coordinate
+/// generation mountinfo-aware code has not proved.
+fn location_has_unknown_coordinates(conn: &Connection, loc: i64) -> io::Result<bool> {
+    let unknown_root: bool = conn
+        .query_row(
+            "SELECT EXISTS(SELECT 1 FROM scan_roots \
+             WHERE location_id = ?1 AND coordinate_version = 0)",
+            [loc],
+            |r| r.get(0),
+        )
+        .map_err(db_err)?;
+    let unknown_file: bool = conn
+        .query_row(
+            "SELECT EXISTS(SELECT 1 FROM files \
+             WHERE location_id = ?1 AND coordinate_version = 0)",
+            [loc],
+            |r| r.get(0),
+        )
+        .map_err(db_err)?;
+    Ok(unknown_root || unknown_file)
+}
+
+/// The evidence a scan root gives about rows written before mountinfo-aware
+/// remote resolution.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum CoordinateEvidence {
+    /// Live metadata matches the mountpoint-relative interpretation.
+    Correct,
+    /// Live metadata matches the false btrfs-boundary interpretation.
+    Legacy,
+    /// Neither interpretation is proven. Index-cache rows may be discarded,
+    /// never guessed, because a wrong guess becomes phantom duplicate evidence.
+    Unproven,
+}
+
+#[derive(Debug)]
+struct ScanRootCoordinateRepair {
+    path: String,
+    evidence: CoordinateEvidence,
+}
+
+#[derive(Debug)]
+struct FileCoordinateRepair {
+    path: String,
+    evidence: CoordinateEvidence,
+}
+
+#[derive(Debug)]
+struct CoordinateRepairPlan {
+    prefix: String,
+    roots: Vec<ScanRootCoordinateRepair>,
+    files: Vec<FileCoordinateRepair>,
+}
+
+type CoordinateSample = (String, i64, i64, i64, i64);
+
+/// Every unknown-generation file row of a location. Rows are the only exact
+/// provenance evidence left by a pre-mountinfo database: their recorded size,
+/// mtime, device and inode can be compared with both live coordinate interpretations.
+fn unknown_coordinate_files(conn: &Connection, loc: i64) -> io::Result<Vec<CoordinateSample>> {
+    let mut st = conn
+        .prepare_cached(
+            "SELECT path, size, mtime_ns, dev, ino FROM files \
+             WHERE location_id = ?1 AND coordinate_version = 0 ORDER BY path",
+        )
+        .map_err(db_err)?;
+    let rows = st
+        .query_map([loc], |r| {
+            Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?))
+        })
+        .map_err(db_err)?;
+    rows.collect::<Result<_, _>>().map_err(db_err)
+}
+
+/// Whether live remote metadata is the same file state an old index row
+/// recorded, plus whether its current device number also matches. Inode zero
+/// is no identity at all and never counts as proof. Device numbers are not
+/// persistent across mounts, so a mismatch is never negative evidence; a
+/// match is used only to break a tie when both coordinate interpretations
+/// otherwise match.
+fn coordinate_stat_evidence(
+    sample: &CoordinateSample,
+    st: crate::remote::RemotePathStat,
+) -> (bool, bool) {
+    let (_, size, mtime_ns, dev, ino) = sample;
+    let same_file = *ino != 0
+        && *size >= 0
+        && !st.is_dir
+        && st.size == *size as u64
+        && st.ino == *ino as u64
+        && st.mtime_secs == (*mtime_ns).max(0) as u64 / 1_000_000_000;
+    let same_dev = *dev > 0 && st.dev == *dev as u64;
+    (same_file, same_dev)
+}
+
+/// The same evidence from a file of the just-finished listing. The listing
+/// has nanosecond mtimes, so it is stronger than the shell stat fallback and
+/// costs no extra remote round trip.
+fn coordinate_listing_evidence(
+    sample: &CoordinateSample,
+    f: &crate::remote::RemoteFile,
+) -> (bool, bool) {
+    let (_, size, mtime_ns, dev, ino) = sample;
+    let same_file = *ino != 0
+        && *size >= 0
+        && f.size == *size as u64
+        && f.ino == *ino as u64
+        && f.mtime_ns == (*mtime_ns).max(0) as u64;
+    let same_dev = *dev > 0 && f.dev == *dev as u64;
+    (same_file, same_dev)
+}
+
+fn coordinate_file_evidence(
+    recorded_dev: i64,
+    correct: (bool, bool),
+    legacy: (bool, bool),
+) -> CoordinateEvidence {
+    match (correct.0, legacy.0) {
+        (true, false) => CoordinateEvidence::Correct,
+        (false, true) => CoordinateEvidence::Legacy,
+        (true, true) if recorded_dev > 0 => coordinate_evidence(correct.1, legacy.1),
+        _ => CoordinateEvidence::Unproven,
+    }
+}
+
+fn coordinate_evidence(correct: bool, legacy: bool) -> CoordinateEvidence {
+    match (correct, legacy) {
+        (true, false) => CoordinateEvidence::Correct,
+        (false, true) => CoordinateEvidence::Legacy,
+        _ => CoordinateEvidence::Unproven,
+    }
+}
+
+fn transformed_coordinate(prefix: &str, path: &str) -> String {
+    if path.is_empty() {
+        prefix.to_string()
+    } else {
+        format!("{prefix}/{path}")
+    }
+}
+
+/// Build an evidence-based repair plan for the one false-boundary coordinate
+/// generation. This function performs every network probe before the scan's
+/// SQLite write transaction begins. Rows are never rewritten merely because
+/// their text is outside or inside a prefix: correct mount-relative rows may
+/// legitimately lie outside the boundary, and legacy rows may lexically
+/// collide with it. Exact live metadata classifies each file first. Only rows
+/// that exact evidence cannot classify may inherit the generation of their
+/// nearest scan root after that root itself is proved by consistent exact
+/// evidence or an unambiguous live directory; scan-root text alone proves nothing.
+fn prepare_remote_coordinate_repair(
+    conn: &Connection,
+    opened: &crate::remote::Opened<'_>,
     loc: i64,
     boundary_root: &str,
     new_root: &str,
-) -> io::Result<()> {
+    listing: &[crate::remote::RemoteFile],
+) -> io::Result<Option<CoordinateRepairPlan>> {
     let Some(prefix) = remote_coordinate_rebase_prefix(boundary_root, new_root)? else {
-        return Ok(());
+        return Ok(None);
     };
-
-    let roots: Vec<String> = {
-        let mut stmt = tx
-            .prepare("SELECT path FROM scan_roots WHERE location_id = ?1")
-            .map_err(db_err)?;
-        let rows = stmt.query_map([loc], |r| r.get(0)).map_err(db_err)?;
-        rows.collect::<Result<Vec<_>, _>>().map_err(db_err)?
-    };
-    let normalized: std::collections::BTreeSet<String> = roots
+    if !location_has_unknown_coordinates(conn, loc)? {
+        return Ok(None);
+    }
+    let roots: Vec<String> = scan_root_rows(conn, loc)?
         .into_iter()
-        .map(|path| {
-            if coordinate_within_prefix(&path, &prefix) {
-                path
-            } else if path.is_empty() {
-                prefix.clone()
-            } else {
-                format!("{prefix}/{path}")
+        .filter_map(|(path, version)| (version == 0).then_some(path))
+        .collect();
+    let samples = unknown_coordinate_files(conn, loc)?;
+    let listed: std::collections::HashMap<&str, &crate::remote::RemoteFile> =
+        listing.iter().map(|f| (f.path.as_str(), f)).collect();
+
+    // Exact positive listing evidence needs no network probe. Every other row
+    // is probed under both interpretations; alignment of the answer is
+    // positional, and shell-unsafe or unreadable candidates initially yield
+    // no proof. Scan-root provenance below can still classify such a row:
+    // `chmod 000` makes a real file indistinguishable from a missing one.
+    let mut files = Vec::with_capacity(samples.len());
+    let mut probe_paths = Vec::new();
+    let mut probe_refs = Vec::new();
+    for sample in &samples {
+        let correct_coordinate = sample.0.as_str();
+        let legacy_coordinate = transformed_coordinate(&prefix, &sample.0);
+        let correct_listed = listed
+            .get(correct_coordinate)
+            .map(|f| coordinate_listing_evidence(sample, f))
+            .unwrap_or((false, false));
+        let legacy_listed = listed
+            .get(legacy_coordinate.as_str())
+            .map(|f| coordinate_listing_evidence(sample, f))
+            .unwrap_or((false, false));
+        let evidence = coordinate_file_evidence(sample.3, correct_listed, legacy_listed);
+        let file_index = files.len();
+        files.push(FileCoordinateRepair {
+            path: sample.0.clone(),
+            evidence,
+        });
+        if evidence == CoordinateEvidence::Unproven {
+            let correct_index = probe_paths.len();
+            probe_paths.push(crate::remote::join_remote(new_root, &sample.0));
+            let legacy_index = probe_paths.len();
+            probe_paths.push(crate::remote::join_remote(boundary_root, &sample.0));
+            probe_refs.push((file_index, sample.clone(), correct_index, legacy_index));
+        }
+    }
+    let stats = if probe_paths.is_empty() {
+        Vec::new()
+    } else {
+        opened.stat_paths(&probe_paths)?
+    };
+    for (file_index, sample, correct_index, legacy_index) in probe_refs {
+        let correct = stats
+            .get(correct_index)
+            .and_then(|st| *st)
+            .map(|st| coordinate_stat_evidence(&sample, st))
+            .unwrap_or((false, false));
+        let legacy = stats
+            .get(legacy_index)
+            .and_then(|st| *st)
+            .map(|st| coordinate_stat_evidence(&sample, st))
+            .unwrap_or((false, false));
+        files[file_index].evidence = coordinate_file_evidence(sample.3, correct, legacy);
+    }
+
+    // A scan root is a provenance record, not merely a lexical prefix: rows
+    // written by one scan share that scan's coordinate generation. Use the
+    // nearest covering root so a broad historical root does not steal rows
+    // that a nested scan wrote. Exact file evidence is still stronger than
+    // provenance; it is never overwritten by a root. Contradictory exact
+    // evidence makes the root unproven instead of letting either side win.
+    let nearest_roots: Vec<Option<usize>> = files
+        .iter()
+        .map(|file| {
+            let mut nearest = None;
+            for (index, root) in roots.iter().enumerate() {
+                if scan_root_covers(root, &file.path)
+                    && nearest.is_none_or(|best: usize| root.len() > roots[best].len())
+                {
+                    nearest = Some(index);
+                }
             }
+            nearest
         })
         .collect();
-    tx.execute(
-        "DELETE FROM scan_roots WHERE location_id = ?1",
-        params![loc],
-    )
-    .map_err(db_err)?;
-    {
-        let mut insert = tx
-            .prepare_cached("INSERT INTO scan_roots (location_id, path) VALUES (?1, ?2)")
-            .map_err(db_err)?;
-        for path in normalized {
-            insert.execute(params![loc, path]).map_err(db_err)?;
+    let mut root_counts = vec![(0usize, 0usize); roots.len()];
+    for (file_index, nearest) in nearest_roots.iter().enumerate() {
+        let Some(root_index) = nearest else {
+            continue;
+        };
+        match files[file_index].evidence {
+            CoordinateEvidence::Correct => root_counts[*root_index].0 += 1,
+            CoordinateEvidence::Legacy => root_counts[*root_index].1 += 1,
+            CoordinateEvidence::Unproven => {}
         }
     }
 
-    // Rows already inside the boundary are correct. Everything else in this
-    // filesystem-identity namespace is legacy boundary-relative evidence.
-    // OR IGNORE keeps the scan atomic when the corrected row already exists;
-    // those conflicts are merged and deleted below.
-    tx.execute(
-        "UPDATE OR IGNORE files SET path = ?2 || '/' || path \
-         WHERE location_id = ?1 \
-           AND NOT (path = ?2 OR substr(path, 1, length(?2) + 1) = ?2 || '/')",
-        params![loc, prefix],
-    )
-    .map_err(db_err)?;
+    let mut root_repairs = Vec::new();
+    for (index, root) in roots.iter().enumerate() {
+        let (correct, legacy) = root_counts[index];
+        let evidence = if correct > 0 && legacy == 0 {
+            CoordinateEvidence::Correct
+        } else if legacy > 0 && correct == 0 {
+            CoordinateEvidence::Legacy
+        } else if correct == 0 && legacy == 0 {
+            // A directory alone carries no inode evidence in the index. When
+            // exactly one interpretation of the scan root still exists, that
+            // is enough for a coverage record; it still does not override
+            // exact file evidence.
+            let correct_dir = opened.is_dir(&crate::remote::join_remote(new_root, root))?;
+            let legacy_dir = opened.is_dir(&crate::remote::join_remote(boundary_root, root))?;
+            coordinate_evidence(correct_dir == Some(true), legacy_dir == Some(true))
+        } else {
+            CoordinateEvidence::Unproven
+        };
+        root_repairs.push(ScanRootCoordinateRepair {
+            path: root.clone(),
+            evidence,
+        });
+    }
 
-    // The only rows still outside the prefix are duplicates of corrected rows.
-    // Move compatible digest evidence onto the surviving row before deleting
-    // the duplicate. Requiring size, mtime and inode keeps this conservative:
-    // uncertain evidence is simply recomputed by the scan/hash pipeline.
+    // Rows whose file cannot currently be statted inherit the generation of
+    // the nearest proved scan root. This is what preserves digest/inode
+    // evidence across an incomplete scan (for example an unreadable
+    // directory): the scan root is proof that the row was written in that
+    // coordinate system. Rows with no proved root remain unproven and are
+    // discarded rather than guessed.
+    for (file_index, file) in files.iter_mut().enumerate() {
+        if file.evidence == CoordinateEvidence::Unproven {
+            if let Some(root_index) = nearest_roots[file_index] {
+                file.evidence = root_repairs[root_index].evidence;
+            }
+        }
+    }
+
+    Ok(Some(CoordinateRepairPlan {
+        prefix,
+        roots: root_repairs,
+        files,
+    }))
+}
+
+/// Apply a prepared coordinate repair atomically with the scan that proved
+/// the boundary. File rows carry the exact or inherited scan-root evidence
+/// prepared above: unproven rows are deleted first, correct rows are marked in
+/// place, and proved legacy rows are moved under the boundary prefix.
+/// Digest-bearing conflicts are merged exactly as before when size, mtime and
+/// nonzero inode prove that both rows describe the same file state. Rows left
+/// unknown afterwards are index debris and are removed rather than trusted as
+/// available evidence.
+fn apply_remote_coordinate_repair(
+    tx: &rusqlite::Transaction<'_>,
+    loc: i64,
+    plan: &CoordinateRepairPlan,
+) -> io::Result<()> {
+    {
+        let mut delete = tx
+            .prepare_cached(
+                "DELETE FROM files \
+                 WHERE location_id = ?1 AND path = ?2 AND coordinate_version = 0",
+            )
+            .map_err(db_err)?;
+        let mut correct = tx
+            .prepare_cached(
+                "UPDATE files SET coordinate_version = ?3 \
+                 WHERE location_id = ?1 AND path = ?2 AND coordinate_version = 0",
+            )
+            .map_err(db_err)?;
+        let mut legacy = tx
+            .prepare_cached(
+                "UPDATE OR IGNORE files SET path = ?3, coordinate_version = ?4 \
+                 WHERE location_id = ?1 AND path = ?2 AND coordinate_version = 0",
+            )
+            .map_err(db_err)?;
+        for repair in &plan.files {
+            match repair.evidence {
+                CoordinateEvidence::Unproven => {
+                    delete.execute(params![loc, repair.path]).map_err(db_err)?;
+                }
+                CoordinateEvidence::Correct => {
+                    correct
+                        .execute(params![loc, repair.path, COORDINATE_VERSION_CURRENT])
+                        .map_err(db_err)?;
+                }
+                CoordinateEvidence::Legacy => {
+                    let moved = transformed_coordinate(&plan.prefix, &repair.path);
+                    legacy
+                        .execute(params![loc, repair.path, moved, COORDINATE_VERSION_CURRENT])
+                        .map_err(db_err)?;
+                }
+            }
+        }
+    }
+
+    // A legacy row can move onto a correct row of the same physical file
+    // (the mixed databases produced by the intermediate text-only repair).
+    // Keep the correct coordinate and donate any compatible digest evidence.
     tx.execute(
         "UPDATE files AS keep SET \
            sample = COALESCE(keep.sample, stale.sample), \
@@ -1472,32 +1783,51 @@ fn rebase_remote_coordinate_rows(
          WHERE keep.location_id = ?1 \
            AND stale.location_id = keep.location_id \
            AND keep.path = ?2 || '/' || stale.path \
-           AND NOT (stale.path = ?2 OR substr(stale.path, 1, length(?2) + 1) = ?2 || '/') \
+           AND stale.coordinate_version = 0 \
            AND stale.size = keep.size \
            AND stale.mtime_ns = keep.mtime_ns \
            AND stale.ino = keep.ino \
            AND stale.ino != 0",
-        params![loc, prefix],
+        params![loc, plan.prefix],
     )
     .map_err(db_err)?;
     tx.execute(
-        "DELETE FROM files \
-         WHERE location_id = ?1 \
-           AND NOT (path = ?2 OR substr(path, 1, length(?2) + 1) = ?2 || '/')",
-        params![loc, prefix],
+        "DELETE FROM files WHERE location_id = ?1 AND coordinate_version = 0",
+        [loc],
     )
     .map_err(db_err)?;
-    Ok(())
-}
 
-/// Whether every scan root already lies inside the filesystem-identity
-/// boundary prefix. Correct rows in a plain-fsid identity namespace cannot
-/// be outside that boundary: the boundary is what gives the location its
-/// distinct statfs id in the first place.
-fn scan_roots_outside_coordinate_prefix(roots: &[String], prefix: &str) -> bool {
-    roots
-        .iter()
-        .any(|root| !coordinate_within_prefix(root, prefix))
+    let mut final_roots: std::collections::BTreeSet<String> = scan_root_rows(tx, loc)?
+        .into_iter()
+        .filter_map(|(path, version)| (version == COORDINATE_VERSION_CURRENT).then_some(path))
+        .collect();
+    for repair in &plan.roots {
+        match repair.evidence {
+            CoordinateEvidence::Correct => {
+                final_roots.insert(repair.path.clone());
+            }
+            CoordinateEvidence::Legacy => {
+                final_roots.insert(transformed_coordinate(&plan.prefix, &repair.path));
+            }
+            CoordinateEvidence::Unproven => {}
+        }
+    }
+    tx.execute(
+        "DELETE FROM scan_roots WHERE location_id = ?1",
+        params![loc],
+    )
+    .map_err(db_err)?;
+    let mut insert = tx
+        .prepare_cached(
+            "INSERT INTO scan_roots (location_id, path, coordinate_version) VALUES (?1, ?2, ?3)",
+        )
+        .map_err(db_err)?;
+    for path in final_roots {
+        insert
+            .execute(params![loc, path, COORDINATE_VERSION_CURRENT])
+            .map_err(db_err)?;
+    }
+    Ok(())
 }
 
 /// Whether mountpoint-relative `scan_root` covers mountpoint-relative
@@ -1532,20 +1862,29 @@ fn remote_scan_scope_covered(conn: &Connection, uuid: &str, prefix: &str) -> io:
     let Some(loc) = loc else {
         return Ok(false);
     };
-    Ok(scan_roots(conn, loc)?
-        .iter()
-        .any(|root| scan_root_covers(root, prefix)))
+    Ok(scan_root_rows(conn, loc)?.iter().any(|(root, version)| {
+        *version == COORDINATE_VERSION_CURRENT && scan_root_covers(root, prefix)
+    }))
 }
 
-/// Whether the live filesystem proves an inner identity boundary and any
-/// recorded scan root still lies outside it. Such coverage is not usable:
-/// scanning must run so mixed legacy coordinates are normalized before a
-/// positional duplicate search consumes them.
+/// Whether live resolution proves the whole-filesystem namespace in which
+/// pre-mountinfo rows may share one plain fsid.
+fn plain_remote_filesystem_namespace(rr: &crate::remote::RemoteRoot) -> bool {
+    crate::remote::filesystem_namespace(rr).is_some_and(|(_, namespace)| namespace.is_none())
+}
+
+/// Whether the live filesystem proves an inner identity boundary while the
+/// location still has unknown-generation coordinates. Unknown coverage is
+/// never consumed: scanning must run so evidence-based repair classifies or
+/// removes it before a positional duplicate search uses the estate report.
 fn remote_scan_scope_needs_coordinate_repair(
     conn: &Connection,
     uuid: &str,
     opened: &crate::remote::Opened<'_>,
 ) -> io::Result<bool> {
+    if !plain_remote_filesystem_namespace(&opened.rr) {
+        return Ok(false);
+    }
     let loc: Option<i64> = conn
         .query_row("SELECT id FROM locations WHERE uuid = ?1", [uuid], |r| {
             r.get(0)
@@ -1555,17 +1894,23 @@ fn remote_scan_scope_needs_coordinate_repair(
     let Some(loc) = loc else {
         return Ok(false);
     };
-    let roots = scan_roots(conn, loc)?;
-    let Some(boundary) = opened.identity_boundary()? else {
+    if !location_has_unknown_coordinates(conn, loc)? {
         return Ok(false);
-    };
-    let Some(base) = opened.rr.mount.as_deref() else {
-        return Ok(false);
-    };
-    let Some(prefix) = remote_coordinate_rebase_prefix(&boundary, base)? else {
-        return Ok(false);
-    };
-    Ok(scan_roots_outside_coordinate_prefix(&roots, &prefix))
+    }
+    match opened.identity_boundary()? {
+        crate::remote::IdentityBoundary::Inner(boundary) => {
+            let Some(base) = opened.rr.mount.as_deref() else {
+                return Ok(false);
+            };
+            Ok(remote_coordinate_rebase_prefix(&boundary, base)?.is_some())
+        }
+        // Equal target/mount identities are positive proof that this plain
+        // filesystem namespace has no false btrfs boundary generation.
+        crate::remote::IdentityBoundary::NoInner => Ok(false),
+        // Without boundary proof, unknown rows must never be consumed merely
+        // because a current-generation scan root happens to cover the target.
+        crate::remote::IdentityBoundary::Unknown => Ok(true),
+    }
 }
 
 /// Whether opening the transport failed before any remote command could
@@ -1730,13 +2075,46 @@ fn scan_opened_remote(
         ..ScanSummary::default()
     };
 
-    let tx = idx.conn.unchecked_transaction().map_err(db_err)?;
-    let old_root: Option<String> = tx
-        .query_row("SELECT root FROM locations WHERE uuid = ?1", [&uuid], |r| {
-            r.get(0)
-        })
+    // Coordinate evidence is gathered before the write transaction: remote
+    // stat probes may take network time and must never hold the SQLite lock.
+    // New locations have no unknown rows and skip even those probes.
+    let existing_location: Option<(i64, String)> = idx
+        .conn
+        .query_row(
+            "SELECT id, root FROM locations WHERE uuid = ?1",
+            [&uuid],
+            |r| Ok((r.get(0)?, r.get(1)?)),
+        )
         .optional()
         .map_err(db_err)?;
+    let mut repair_plan = None;
+    if plain_remote_filesystem_namespace(&rr) {
+        if let Some((existing_loc, _)) = existing_location {
+            if location_has_unknown_coordinates(&idx.conn, existing_loc)? {
+                match opened.identity_boundary()? {
+                    crate::remote::IdentityBoundary::Inner(boundary) => {
+                        repair_plan = prepare_remote_coordinate_repair(
+                            &idx.conn,
+                            opened,
+                            existing_loc,
+                            &boundary,
+                            &base,
+                            &listing.files,
+                        )?;
+                    }
+                    // Equal target/mount identities prove that this plain
+                    // filesystem namespace has no false-boundary generation.
+                    // Rows outside the scan target need no mass rewrite: the
+                    // live boundary proof is checked again before coverage is
+                    // consumed, and rows the scan touches are marked in place.
+                    crate::remote::IdentityBoundary::NoInner => {}
+                    crate::remote::IdentityBoundary::Unknown => {}
+                }
+            }
+        }
+    }
+
+    let tx = idx.conn.unchecked_transaction().map_err(db_err)?;
     let loc: i64 = tx
         .query_row(
             "INSERT INTO locations (uuid, host, root, online, last_seen, cow, transport) \
@@ -1755,26 +2133,13 @@ fn scan_opened_remote(
             |r| r.get(0),
         )
         .map_err(db_err)?;
-    let existing_scan_roots = scan_roots(&tx, loc)?;
-    // A newly inserted location has no rows at all, so there is nothing a
-    // boundary proof could migrate. Existing locations need the proof even
-    // when their root did not change: an interrupted earlier fix may have
-    // left mixed coordinates behind.
-    if old_root.is_some() || !existing_scan_roots.is_empty() {
-        if let Some(boundary) = opened.identity_boundary()? {
-            if let Some(prefix) = remote_coordinate_rebase_prefix(&boundary, &base)? {
-                let coordinate_check = old_root.as_deref() != Some(base.as_str())
-                    || scan_roots_outside_coordinate_prefix(&existing_scan_roots, &prefix);
-                if coordinate_check {
-                    rebase_remote_coordinate_rows(&tx, loc, &boundary, &base)?;
-                }
-            }
-        }
+    if let Some(plan) = &repair_plan {
+        apply_remote_coordinate_repair(&tx, loc, plan)?;
     }
     // The folder given, relative to the mountpoint (as for a local volume).
     tx.execute(
-        "INSERT OR IGNORE INTO scan_roots (location_id, path) VALUES (?1, ?2)",
-        params![loc, prefix],
+        "INSERT INTO scan_roots (location_id, path, coordinate_version) VALUES (?1, ?2, ?3)          ON CONFLICT(location_id, path) DO UPDATE SET coordinate_version = excluded.coordinate_version",
+        params![loc, prefix, COORDINATE_VERSION_CURRENT],
     )
     .map_err(db_err)?;
     let gen: i64 = tx
@@ -1792,22 +2157,24 @@ fn scan_opened_remote(
             .map_err(db_err)?;
         let mut insert = tx
             .prepare_cached(
-                "INSERT INTO files (location_id, path, size, mtime_ns, dev, ino, seen) \
-                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)",
+                "INSERT INTO files (location_id, path, size, mtime_ns, dev, ino, seen, coordinate_version) \
+                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8)",
             )
             .map_err(db_err)?;
         let mut touch = tx
-            .prepare_cached("UPDATE files SET seen = ?3 WHERE location_id = ?1 AND path = ?2")
+            .prepare_cached(
+                "UPDATE files SET seen = ?3, coordinate_version = ?4 WHERE location_id = ?1 AND path = ?2",
+            )
             .map_err(db_err)?;
         let mut touch_dev = tx
             .prepare_cached(
-                "UPDATE files SET dev = ?3, seen = ?4 WHERE location_id = ?1 AND path = ?2",
+                "UPDATE files SET dev = ?3, seen = ?4, coordinate_version = ?5 WHERE location_id = ?1 AND path = ?2",
             )
             .map_err(db_err)?;
         let mut reset = tx
             .prepare_cached(
                 "UPDATE files SET size = ?3, mtime_ns = ?4, dev = ?5, ino = ?6, sample = NULL, \
-                 full = NULL, algo = 'blake3', seen = ?7 WHERE location_id = ?1 AND path = ?2",
+                 full = NULL, algo = 'blake3', seen = ?7, coordinate_version = ?8 WHERE location_id = ?1 AND path = ?2",
             )
             .map_err(db_err)?;
         for f in &listing.files {
@@ -1830,7 +2197,16 @@ fn scan_opened_remote(
             match old {
                 None => {
                     insert
-                        .execute(params![loc, f.path, size, mtime, dev, ino, gen])
+                        .execute(params![
+                            loc,
+                            f.path,
+                            size,
+                            mtime,
+                            dev,
+                            ino,
+                            gen,
+                            COORDINATE_VERSION_CURRENT
+                        ])
                         .map_err(db_err)?;
                     sum.new += 1;
                 }
@@ -1838,19 +2214,30 @@ fn scan_opened_remote(
                     if (osize, omtime, oino) == (size, mtime, ino) =>
                 {
                     if odev == dev {
-                        touch.execute(params![loc, f.path, gen]).map_err(db_err)?;
+                        touch
+                            .execute(params![loc, f.path, gen, COORDINATE_VERSION_CURRENT])
+                            .map_err(db_err)?;
                     } else {
                         // Correcting or learning st_dev is metadata maintenance,
                         // not evidence that the bytes changed: keep the digest.
                         touch_dev
-                            .execute(params![loc, f.path, dev, gen])
+                            .execute(params![loc, f.path, dev, gen, COORDINATE_VERSION_CURRENT])
                             .map_err(db_err)?;
                     }
                     sum.unchanged += 1;
                 }
                 Some(_) => {
                     reset
-                        .execute(params![loc, f.path, size, mtime, dev, ino, gen])
+                        .execute(params![
+                            loc,
+                            f.path,
+                            size,
+                            mtime,
+                            dev,
+                            ino,
+                            gen,
+                            COORDINATE_VERSION_CURRENT
+                        ])
                         .map_err(db_err)?;
                     sum.changed += 1;
                 }
@@ -2061,8 +2448,8 @@ pub(crate) fn scan_with(
     let start_ns = now_ns();
     // The folder given, so `apply` can quarantine inside it.
     tx.execute(
-        "INSERT OR IGNORE INTO scan_roots (location_id, path) VALUES (?1, ?2)",
-        params![loc, prefix],
+        "INSERT INTO scan_roots (location_id, path, coordinate_version) VALUES (?1, ?2, ?3)          ON CONFLICT(location_id, path) DO UPDATE SET coordinate_version = excluded.coordinate_version",
+        params![loc, prefix, COORDINATE_VERSION_CURRENT],
     )
     .map_err(db_err)?;
     let gen: i64 = tx
@@ -2109,21 +2496,21 @@ pub(crate) fn scan_with(
         let mut insert = tx
             .prepare_cached(
                 "INSERT INTO files \
-                 (location_id, path, size, mtime_ns, dev, ino, seen, racy, ctime_ns) \
-                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9)",
+                 (location_id, path, size, mtime_ns, dev, ino, seen, racy, ctime_ns, coordinate_version) \
+                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10)",
             )
             .map_err(db_err)?;
         let mut touch = tx
             .prepare_cached(
-                "UPDATE files SET seen = ?3, dev = ?4, racy = ?5, ctime_ns = ?6, ino = ?7 \
-                 WHERE location_id = ?1 AND path = ?2",
+                "UPDATE files SET seen = ?3, dev = ?4, racy = ?5, ctime_ns = ?6, ino = ?7, \
+                 coordinate_version = ?8 WHERE location_id = ?1 AND path = ?2",
             )
             .map_err(db_err)?;
         let mut reset = tx
             .prepare_cached(
                 "UPDATE files SET size = ?3, mtime_ns = ?4, dev = ?5, ino = ?6, \
-                 sample = NULL, full = NULL, md5 = NULL, sha1 = NULL, seen = ?7, racy = ?8, ctime_ns = ?9 \
-                 WHERE location_id = ?1 AND path = ?2",
+                 sample = NULL, full = NULL, md5 = NULL, sha1 = NULL, seen = ?7, racy = ?8, ctime_ns = ?9, \
+                 coordinate_version = ?10 WHERE location_id = ?1 AND path = ?2",
             )
             .map_err(db_err)?;
         let ino_stable = vol.ino_stable;
@@ -2139,81 +2526,121 @@ pub(crate) fn scan_with(
         // on a FUSE or network volume every `stat` is a round trip. The
         // decision is the same either way: compare the observed
         // (size, mtime, inode) with the row.
-        let mut record = |path: &Path,
-                          listed: Option<&Stat>,
-                          sum: &mut ScanSummary|
-         -> rusqlite::Result<()> {
-            let fresh;
-            let st = match listed {
-                Some(st) => st,
-                None => {
-                    let meta = if follow {
-                        std::fs::metadata(path)
-                    } else {
-                        std::fs::symlink_metadata(path)
-                    };
-                    let Ok(meta) = meta else {
-                        note_skip(sum, path);
-                        return Ok(());
-                    };
-                    fresh = stat_of(&meta);
-                    &fresh
-                }
-            };
-            let rel = path
-                .strip_prefix(&vol.mount_point)
-                .ok()
-                .and_then(Path::to_str);
-            // A followed link may lead off the volume; a non-UTF-8 name cannot
-            // be stored losslessly in a TEXT column. Neither is indexed.
-            let (Some(rel), true) = (rel, st.dev == root_dev) else {
-                note_skip(sum, path);
-                return Ok(());
-            };
-            sum.seen += 1;
-            type Old = (i64, i64, i64, bool, Option<Vec<u8>>);
-            let old: Option<Old> = get
-                .query_row(params![loc, rel], |r| {
-                    Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?))
-                })
-                .optional()?;
-            let (size, mtime, dev, ino) = (
-                to_sql(st.size),
-                to_sql(st.mtime_ns),
-                to_sql(st.dev),
-                if ino_stable { to_sql(st.ino) } else { 0 },
-            );
-            let racy = is_racy(st.mtime_ns, start_ns);
-            let ctime = st.ctime_ns.map(to_sql);
-            match old {
-                None => {
-                    insert.execute(params![loc, rel, size, mtime, dev, ino, gen, racy, ctime])?;
-                    sum.new += 1;
-                }
-                Some((s, m, i, false, _))
-                    if (s, m, if ino_stable { i } else { 0 }) == (size, mtime, ino) =>
-                {
-                    touch.execute(params![loc, rel, gen, dev, racy, ctime, ino])?;
-                    sum.unchanged += 1;
-                }
-                // Same stat, but recorded too close to its scan: content may
-                // have changed within that timestamp tick. Read it again.
-                Some((s, m, i, true, before))
-                    if (s, m, if ino_stable { i } else { 0 }) == (size, mtime, ino) =>
-                {
-                    reset.execute(params![loc, rel, size, mtime, dev, ino, gen, racy, ctime])?;
-                    sum.racy_rechecked += 1;
-                    if let Some(b) = before {
-                        racy_before.push((rel.to_string(), b));
+        let mut record =
+            |path: &Path, listed: Option<&Stat>, sum: &mut ScanSummary| -> rusqlite::Result<()> {
+                let fresh;
+                let st = match listed {
+                    Some(st) => st,
+                    None => {
+                        let meta = if follow {
+                            std::fs::metadata(path)
+                        } else {
+                            std::fs::symlink_metadata(path)
+                        };
+                        let Ok(meta) = meta else {
+                            note_skip(sum, path);
+                            return Ok(());
+                        };
+                        fresh = stat_of(&meta);
+                        &fresh
+                    }
+                };
+                let rel = path
+                    .strip_prefix(&vol.mount_point)
+                    .ok()
+                    .and_then(Path::to_str);
+                // A followed link may lead off the volume; a non-UTF-8 name cannot
+                // be stored losslessly in a TEXT column. Neither is indexed.
+                let (Some(rel), true) = (rel, st.dev == root_dev) else {
+                    note_skip(sum, path);
+                    return Ok(());
+                };
+                sum.seen += 1;
+                type Old = (i64, i64, i64, bool, Option<Vec<u8>>);
+                let old: Option<Old> = get
+                    .query_row(params![loc, rel], |r| {
+                        Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?))
+                    })
+                    .optional()?;
+                let (size, mtime, dev, ino) = (
+                    to_sql(st.size),
+                    to_sql(st.mtime_ns),
+                    to_sql(st.dev),
+                    if ino_stable { to_sql(st.ino) } else { 0 },
+                );
+                let racy = is_racy(st.mtime_ns, start_ns);
+                let ctime = st.ctime_ns.map(to_sql);
+                match old {
+                    None => {
+                        insert.execute(params![
+                            loc,
+                            rel,
+                            size,
+                            mtime,
+                            dev,
+                            ino,
+                            gen,
+                            racy,
+                            ctime,
+                            COORDINATE_VERSION_CURRENT
+                        ])?;
+                        sum.new += 1;
+                    }
+                    Some((s, m, i, false, _))
+                        if (s, m, if ino_stable { i } else { 0 }) == (size, mtime, ino) =>
+                    {
+                        touch.execute(params![
+                            loc,
+                            rel,
+                            gen,
+                            dev,
+                            racy,
+                            ctime,
+                            ino,
+                            COORDINATE_VERSION_CURRENT
+                        ])?;
+                        sum.unchanged += 1;
+                    }
+                    // Same stat, but recorded too close to its scan: content may
+                    // have changed within that timestamp tick. Read it again.
+                    Some((s, m, i, true, before))
+                        if (s, m, if ino_stable { i } else { 0 }) == (size, mtime, ino) =>
+                    {
+                        reset.execute(params![
+                            loc,
+                            rel,
+                            size,
+                            mtime,
+                            dev,
+                            ino,
+                            gen,
+                            racy,
+                            ctime,
+                            COORDINATE_VERSION_CURRENT
+                        ])?;
+                        sum.racy_rechecked += 1;
+                        if let Some(b) = before {
+                            racy_before.push((rel.to_string(), b));
+                        }
+                    }
+                    Some(_) => {
+                        reset.execute(params![
+                            loc,
+                            rel,
+                            size,
+                            mtime,
+                            dev,
+                            ino,
+                            gen,
+                            racy,
+                            ctime,
+                            COORDINATE_VERSION_CURRENT
+                        ])?;
+                        sum.changed += 1;
                     }
                 }
-                Some(_) => {
-                    reset.execute(params![loc, rel, size, mtime, dev, ino, gen, racy, ctime])?;
-                    sum.changed += 1;
-                }
-            }
-            Ok(())
-        };
+                Ok(())
+            };
         let mut unreadable = 0u64;
         match &plan {
             ZfsPlan::Delta {
@@ -4057,6 +4484,7 @@ mod tests {
                  ALTER TABLE locations DROP COLUMN ino_stable; \
                  ALTER TABLE files DROP COLUMN racy; \
                  ALTER TABLE files DROP COLUMN ctime_ns; \
+                 ALTER TABLE files DROP COLUMN coordinate_version; \
                  ALTER TABLE locations DROP COLUMN zfs_ref; \
                  ALTER TABLE locations DROP COLUMN zfs_ref_guid; \
                  ALTER TABLE locations DROP COLUMN zfs_ref_creation; \

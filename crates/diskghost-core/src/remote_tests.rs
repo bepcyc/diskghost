@@ -433,6 +433,81 @@ fn an_incomplete_fixed_btrfs_scan_keeps_the_superseded_fake_mount_location() {
 }
 
 #[test]
+fn a_plain_fsid_scan_without_an_inner_boundary_proves_legacy_coordinates_in_place() {
+    let target = "/storage/indexed";
+    let file = format!("{target}/shared.bin");
+    let h = FakeHost::linux().with_mount(Some("/"));
+    let ino = h.put(&file, b"f", T0);
+    let e = Estate::new("remote-plain-fsid-no-inner-boundary");
+    let uuid = "ssh://dg-test/a1b2c3d4";
+    let loc = seed_remote_location(&e, uuid, "/");
+    seed_scan_root(&e, loc, "storage/indexed");
+    let digest = FakeHost::digest("md5sum", b"f");
+    seed_file(
+        &e,
+        loc,
+        "storage/indexed/shared.bin",
+        1,
+        0,
+        ino,
+        Some(digest.clone()),
+    );
+    seed_file(&e, loc, "outside.bin", 1, 0, ino + 1, None);
+
+    let first = scan_unless_covered(&e, target, &h);
+    let sum = match first {
+        crate::index::RemoteIndexOutcome::Indexed(scan) => *scan,
+        crate::index::RemoteIndexOutcome::AlreadyCovered { .. } => {
+            panic!("unknown-generation coordinates were consumed before proof")
+        }
+    };
+    assert_eq!(sum.unchanged, 1);
+    assert_eq!(
+        seed_file_paths(&e, loc),
+        ["outside.bin", "storage/indexed/shared.bin"]
+    );
+    let provenance: (i64, i64, Vec<u8>) = e
+        .idx
+        .conn
+        .query_row(
+            "SELECT f.coordinate_version,                     (SELECT coordinate_version FROM scan_roots WHERE location_id = f.location_id),                     f.full              FROM files f WHERE f.location_id = ?1 AND f.path = 'storage/indexed/shared.bin'",
+            [loc],
+            |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
+        )
+        .unwrap();
+    assert_eq!(
+        provenance,
+        (1, 1, digest),
+        "equal target/mount identities prove the coordinate generation without moving rows or losing digests"
+    );
+    let outside_version: i64 = e
+        .idx
+        .conn
+        .query_row(
+            "SELECT coordinate_version FROM files              WHERE location_id = ?1 AND path = 'outside.bin'",
+            [loc],
+            |r| r.get(0),
+        )
+        .unwrap();
+    assert_eq!(
+        outside_version, 0,
+        "rows outside a tiny scan must not cause a location-wide migration rewrite"
+    );
+
+    let finds_before = h.count(|c| c.first().map(String::as_str) == Some("find"));
+    let second = scan_unless_covered(&e, target, &h);
+    assert!(matches!(
+        second,
+        crate::index::RemoteIndexOutcome::AlreadyCovered { uuid: ref u } if u == uuid
+    ));
+    assert_eq!(
+        h.count(|c| c.first().map(String::as_str) == Some("find")),
+        finds_before,
+        "proved no-boundary coordinates must not cause a rescan loop"
+    );
+}
+
+#[test]
 fn a_plain_fsid_btrfs_scan_rebases_pre_mountinfo_rows_into_the_mount_coordinate() {
     let scan = "/storage/remote";
     let target = format!("{scan}/indexed");
@@ -510,6 +585,100 @@ fn a_plain_fsid_btrfs_scan_rebases_pre_mountinfo_rows_into_the_mount_coordinate(
         )
         .unwrap();
     assert_eq!(count, 1);
+    let provenance: (i64, i64) = e
+        .idx
+        .conn
+        .query_row(
+            "SELECT f.coordinate_version,                     (SELECT coordinate_version FROM scan_roots WHERE location_id = f.location_id)              FROM files f WHERE f.location_id = ?1",
+            [loc],
+            |r| Ok((r.get(0)?, r.get(1)?)),
+        )
+        .unwrap();
+    assert_eq!(provenance, (1, 1));
+}
+
+#[test]
+fn an_incomplete_scan_preserves_unseen_rows_through_proved_scan_root_provenance() {
+    let scan = "/storage/remote";
+    let visible = format!("{scan}/visible.bin");
+    let lost = format!("{scan}/blocked/lost.bin");
+    let h = FakeHost::linux()
+        .with_mount(Some("/"))
+        .with_gnu_stat_mount_for_test(scan)
+        .with_fsid_under_for_test(scan, "b7f5ca11")
+        .with_dev_under_for_test(scan, 200);
+    let visible_ino = h.put(&visible, b"visible", T0);
+    let lost_ino = h.put(&lost, b"lost-evidence", T0 + 1);
+    h.remove(&lost);
+    h.find_code.store(1, std::sync::atomic::Ordering::SeqCst);
+
+    let e = Estate::new("remote-btrfs-incomplete-coordinate-rebase");
+    let uuid = "ssh://dg-test/b7f5ca11";
+    e.idx
+        .conn
+        .execute(
+            "INSERT INTO locations (uuid, host, root, online, transport)              VALUES (?1, 'ssh://dg-test', ?2, 1, 'shell')",
+            rusqlite::params![uuid, scan],
+        )
+        .unwrap();
+    let loc: i64 = e
+        .idx
+        .conn
+        .query_row("SELECT id FROM locations WHERE uuid = ?1", [uuid], |r| {
+            r.get(0)
+        })
+        .unwrap();
+    e.idx
+        .conn
+        .execute(
+            "INSERT INTO scan_roots (location_id, path) VALUES (?1, '')",
+            [loc],
+        )
+        .unwrap();
+    for (path, ino, mtime, digest) in [
+        ("visible.bin", visible_ino, T0, vec![7u8; 16]),
+        ("blocked/lost.bin", lost_ino, T0 + 1, vec![8u8; 16]),
+    ] {
+        e.idx
+            .conn
+            .execute(
+                "INSERT INTO files (location_id, path, size, mtime_ns, dev, ino, algo, full, seen)                  VALUES (?1, ?2, CASE ?2 WHEN 'visible.bin' THEN 7 ELSE 13 END, ?3, 0, ?4, 'md5', ?5, 1)",
+                rusqlite::params![loc, path, mtime as i64, ino as i64, digest],
+            )
+            .unwrap();
+    }
+
+    let sum = e.add_remote(&format!("ssh://dg-test/{scan}"), &h).unwrap();
+    assert!(!sum.complete);
+    assert_eq!(sum.vanished, 0);
+    let rows: Vec<(String, i64, i64, Vec<u8>)> = e
+        .idx
+        .conn
+        .prepare("SELECT path, dev, ino, full FROM files WHERE location_id = ?1 ORDER BY path")
+        .unwrap()
+        .query_map([loc], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?)))
+        .unwrap()
+        .map(|r| r.unwrap())
+        .collect();
+    assert_eq!(
+        rows,
+        [
+            (
+                "storage/remote/blocked/lost.bin".to_string(),
+                0,
+                lost_ino as i64,
+                vec![8u8; 16]
+            ),
+            (
+                "storage/remote/visible.bin".to_string(),
+                200,
+                visible_ino as i64,
+                vec![7u8; 16]
+            )
+        ],
+        "the incomplete scan must not discard digest/inode evidence it could not re-read"
+    );
+    assert_eq!(scan_roots_of(&e, uuid), ["storage/remote"]);
 }
 
 #[test]
@@ -855,6 +1024,378 @@ fn a_mixed_coordinate_btrfs_scan_rebases_non_conflicting_legacy_scan_roots() {
             "storage/remote/other/other.bin"
         ]
     );
+}
+
+#[test]
+fn a_v10_index_migrates_to_v11_with_unknown_coordinate_generation() {
+    let e = Estate::new("remote-migrate-v11");
+    let path = e.dir.join("v10.db");
+    {
+        let c = rusqlite::Connection::open(&path).unwrap();
+        for m in &crate::index::MIGRATIONS[..10] {
+            c.execute_batch(m).unwrap();
+        }
+        c.pragma_update(None, "user_version", 10).unwrap();
+        c.execute(
+            "INSERT INTO locations (uuid, host, root, online, last_seen, transport)              VALUES ('ssh://h/1', 'ssh://h', '/', 1, 1, 'shell')",
+            [],
+        )
+        .unwrap();
+        c.execute(
+            "INSERT INTO scan_roots (location_id, path) VALUES (1, 'data')",
+            [],
+        )
+        .unwrap();
+        c.execute(
+            "INSERT INTO files (location_id, path, size, mtime_ns, dev, ino, algo, full, seen)              VALUES (1, 'data/a', 5, 1, 0, 1, 'md5', ?1, 1)",
+            [vec![7u8; 16]],
+        )
+        .unwrap();
+    }
+    let idx = crate::index::Index::open(&path).unwrap();
+    let v: i64 = idx
+        .conn
+        .query_row("PRAGMA user_version", [], |r| r.get(0))
+        .unwrap();
+    assert_eq!(v, crate::index::SCHEMA_VERSION);
+    let row: (i64, i64, Vec<u8>) = idx
+        .conn
+        .query_row(
+            "SELECT f.coordinate_version,                     (SELECT coordinate_version FROM scan_roots WHERE location_id = f.location_id),                     f.full              FROM files f",
+            [],
+            |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
+        )
+        .unwrap();
+    assert_eq!(
+        row,
+        (0, 0, vec![7u8; 16]),
+        "old coordinates are unknown, not guessed; bytes of evidence survive"
+    );
+    assert!(idx
+        .conn
+        .execute("UPDATE files SET coordinate_version = 2", [])
+        .is_err());
+}
+
+fn seed_remote_location(e: &Estate, uuid: &str, root: &str) -> i64 {
+    e.idx
+        .conn
+        .execute(
+            "INSERT INTO locations (uuid, host, root, online, transport) \
+             VALUES (?1, 'ssh://dg-test', ?2, 1, 'shell')",
+            rusqlite::params![uuid, root],
+        )
+        .unwrap();
+    e.idx
+        .conn
+        .query_row("SELECT id FROM locations WHERE uuid = ?1", [uuid], |r| {
+            r.get(0)
+        })
+        .unwrap()
+}
+
+fn seed_scan_root(e: &Estate, loc: i64, root: &str) {
+    e.idx
+        .conn
+        .execute(
+            "INSERT INTO scan_roots (location_id, path) VALUES (?1, ?2)",
+            rusqlite::params![loc, root],
+        )
+        .unwrap();
+}
+
+fn seed_file(
+    e: &Estate,
+    loc: i64,
+    path: &str,
+    size: i64,
+    dev: i64,
+    ino: u64,
+    digest: Option<Vec<u8>>,
+) {
+    let algo = if digest.as_ref().is_some_and(|d| d.len() == 16) {
+        "md5"
+    } else {
+        "blake3"
+    };
+    e.idx
+        .conn
+        .execute(
+            "INSERT INTO files (location_id, path, size, mtime_ns, dev, ino, algo, full, seen) \
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, 1)",
+            rusqlite::params![loc, path, size, T0 as i64, dev, ino as i64, algo, digest],
+        )
+        .unwrap();
+}
+
+fn seed_file_paths(e: &Estate, loc: i64) -> Vec<String> {
+    let mut st = e
+        .idx
+        .conn
+        .prepare("SELECT path FROM files WHERE location_id = ?1 ORDER BY path")
+        .unwrap();
+    st.query_map([loc], |r| r.get(0))
+        .unwrap()
+        .map(Result::unwrap)
+        .collect()
+}
+
+fn btrfs_boundary_fixture(scan: &str) -> FakeHost {
+    FakeHost::linux()
+        .with_mount(Some("/"))
+        .with_gnu_stat_mount_for_test(scan)
+        .with_fsid_under_for_test(scan, "b7f5ca11")
+        .with_dev_under_for_test(scan, 200)
+}
+
+fn scan_unless_covered(e: &Estate, target: &str, h: &FakeHost) -> crate::index::RemoteIndexOutcome {
+    crate::index::remote_scan_unless_covered_with(
+        &e.idx,
+        &format!("ssh://dg-test/{target}"),
+        h,
+        AgentMode::Never,
+        None,
+        &Progress::default(),
+    )
+    .unwrap()
+}
+
+#[test]
+fn file_only_mixed_coordinates_under_a_correct_scan_root_do_not_report_a_phantom() {
+    let scan = "/storage/remote";
+    let target = format!("{scan}/indexed");
+    let file = format!("{target}/shared.bin");
+    let h = btrfs_boundary_fixture(scan);
+    let ino = h.put(&file, b"f", T0);
+    let e = Estate::new("remote-btrfs-fileonly-covered");
+    let uuid = "ssh://dg-test/b7f5ca11";
+    let loc = seed_remote_location(&e, uuid, "/");
+    seed_scan_root(&e, loc, "storage/remote/indexed");
+    seed_file(
+        &e,
+        loc,
+        "indexed/shared.bin",
+        1,
+        0,
+        ino,
+        Some(FakeHost::digest("md5sum", b"f")),
+    );
+    seed_file(
+        &e,
+        loc,
+        "storage/remote/indexed/shared.bin",
+        1,
+        200,
+        ino,
+        None,
+    );
+    write(&e.loc("lv").join("shared.bin"), b"f");
+    e.add("lv");
+
+    let outcome = scan_unless_covered(&e, &target, &h);
+    assert!(
+        matches!(outcome, crate::index::RemoteIndexOutcome::Indexed(_)),
+        "unknown file coordinates must force repair instead of consuming coverage"
+    );
+    assert_eq!(
+        seed_file_paths(&e, loc),
+        ["storage/remote/indexed/shared.bin"],
+        "the boundary-relative row must not survive as a phantom"
+    );
+    let report = e.report(&crate::index_report::IndexReportOptions {
+        min_size: 1,
+        ..Default::default()
+    });
+    assert_eq!(report.groups.len(), 1, "{:#?}", report.groups);
+    assert_eq!(report.groups[0].unique_copies, 2, "{:#?}", report.groups[0]);
+    assert!(
+        report.groups[0]
+            .copies
+            .iter()
+            .all(|c| c.path.as_path() != std::path::Path::new("/indexed/shared.bin")),
+        "phantom path in report: {:#?}",
+        report.groups[0].copies
+    );
+}
+
+#[test]
+fn file_only_mixed_coordinates_without_scan_roots_do_not_report_a_phantom() {
+    let scan = "/storage/remote";
+    let target = format!("{scan}/indexed");
+    let file = format!("{target}/shared.bin");
+    let h = btrfs_boundary_fixture(scan);
+    let ino = h.put(&file, b"f", T0);
+    let e = Estate::new("remote-btrfs-fileonly-noroots");
+    let uuid = "ssh://dg-test/b7f5ca11";
+    let loc = seed_remote_location(&e, uuid, "/");
+    seed_file(
+        &e,
+        loc,
+        "indexed/shared.bin",
+        1,
+        0,
+        ino,
+        Some(FakeHost::digest("md5sum", b"f")),
+    );
+    seed_file(
+        &e,
+        loc,
+        "storage/remote/indexed/shared.bin",
+        1,
+        200,
+        ino,
+        None,
+    );
+    write(&e.loc("lv").join("shared.bin"), b"f");
+    e.add("lv");
+
+    let outcome = scan_unless_covered(&e, &target, &h);
+    assert!(matches!(
+        outcome,
+        crate::index::RemoteIndexOutcome::Indexed(_)
+    ));
+    assert_eq!(
+        seed_file_paths(&e, loc),
+        ["storage/remote/indexed/shared.bin"]
+    );
+    let report = e.report(&crate::index_report::IndexReportOptions {
+        min_size: 1,
+        ..Default::default()
+    });
+    assert_eq!(report.groups.len(), 1, "{:#?}", report.groups);
+    assert_eq!(report.groups[0].unique_copies, 2, "{:#?}", report.groups[0]);
+}
+
+#[test]
+fn file_only_rows_without_scan_roots_keep_live_proven_coordinates_and_digests() {
+    let scan = "/storage/remote";
+    let target = format!("{scan}/indexed");
+    let other = format!("{scan}/other/kept.bin");
+    let h = btrfs_boundary_fixture(scan);
+    h.put(&format!("{target}/shared.bin"), b"f", T0);
+    let other_ino = h.put(&other, b"o", T0);
+    let e = Estate::new("remote-btrfs-fileonly-proven");
+    let uuid = "ssh://dg-test/b7f5ca11";
+    let loc = seed_remote_location(&e, uuid, "/");
+    // No scan root proves provenance here. The row is already in correct
+    // mountpoint-relative coordinates and live stat evidence must save it.
+    seed_file(
+        &e,
+        loc,
+        "storage/remote/other/kept.bin",
+        1,
+        200,
+        other_ino,
+        Some(vec![8u8; 16]),
+    );
+
+    let outcome = scan_unless_covered(&e, &target, &h);
+    assert!(matches!(
+        outcome,
+        crate::index::RemoteIndexOutcome::Indexed(_)
+    ));
+    assert_eq!(
+        seed_file_paths(&e, loc),
+        [
+            "storage/remote/indexed/shared.bin",
+            "storage/remote/other/kept.bin"
+        ],
+        "a proved correct file-only row outside the scan target must survive repair"
+    );
+    let digest: Option<Vec<u8>> = e
+        .idx
+        .conn
+        .query_row(
+            "SELECT full FROM files WHERE location_id = ?1 AND path = 'storage/remote/other/kept.bin'",
+            [loc],
+            |r| r.get(0),
+        )
+        .unwrap();
+    assert_eq!(digest, Some(vec![8u8; 16]));
+}
+
+#[test]
+fn a_legacy_scan_target_whose_text_collides_with_the_boundary_prefix_is_rebased() {
+    let scan = "/storage/remote";
+    let target = format!("{scan}/storage/remote/indexed");
+    let file = format!("{target}/shared.bin");
+    let h = btrfs_boundary_fixture(scan);
+    let ino = h.put(&file, b"f", T0);
+    let e = Estate::new("remote-btrfs-prefix-collision");
+    let uuid = "ssh://dg-test/b7f5ca11";
+    let loc = seed_remote_location(&e, uuid, scan);
+    seed_scan_root(&e, loc, "storage/remote/indexed");
+    seed_file(
+        &e,
+        loc,
+        "storage/remote/indexed/shared.bin",
+        1,
+        0,
+        ino,
+        Some(vec![7u8; 16]),
+    );
+
+    let sum = match scan_unless_covered(&e, &target, &h) {
+        crate::index::RemoteIndexOutcome::Indexed(sum) => *sum,
+        crate::index::RemoteIndexOutcome::AlreadyCovered { uuid } => {
+            panic!("unknown colliding coordinates were consumed as coverage for {uuid}")
+        }
+    };
+    assert_eq!(sum.unchanged, 1);
+    assert_eq!(
+        scan_roots_of(&e, uuid),
+        ["storage/remote/storage/remote/indexed"]
+    );
+    assert_eq!(
+        seed_file_paths(&e, loc),
+        ["storage/remote/storage/remote/indexed/shared.bin"],
+        "lexically colliding legacy coordinates must gain the boundary prefix exactly once"
+    );
+}
+
+#[test]
+fn correct_mount_relative_rows_outside_the_boundary_are_not_rebased() {
+    let scan = "/storage/remote";
+    let target = format!("{scan}/indexed");
+    let h = btrfs_boundary_fixture(scan);
+    let target_ino = h.put(&format!("{target}/shared.bin"), b"f", T0);
+    let outside_ino = h.put("/outside/kept.bin", b"o", T0);
+    let e = Estate::new("remote-btrfs-correct-outside");
+    let uuid = "ssh://dg-test/b7f5ca11";
+    let loc = seed_remote_location(&e, uuid, "/");
+    seed_scan_root(&e, loc, "indexed");
+    seed_scan_root(&e, loc, "outside");
+    seed_file(&e, loc, "indexed/shared.bin", 1, 0, target_ino, None);
+    seed_file(
+        &e,
+        loc,
+        "outside/kept.bin",
+        1,
+        0,
+        outside_ino,
+        Some(vec![9u8; 16]),
+    );
+
+    let outcome = scan_unless_covered(&e, &target, &h);
+    assert!(matches!(
+        outcome,
+        crate::index::RemoteIndexOutcome::Indexed(_)
+    ));
+    assert_eq!(
+        seed_file_paths(&e, loc),
+        ["outside/kept.bin", "storage/remote/indexed/shared.bin"],
+        "live-proven correct rows outside the boundary must keep their coordinates"
+    );
+    let digest: Option<Vec<u8>> = e
+        .idx
+        .conn
+        .query_row(
+            "SELECT full FROM files WHERE location_id = ?1 AND path = 'outside/kept.bin'",
+            [loc],
+            |r| r.get(0),
+        )
+        .unwrap();
+    assert_eq!(digest, Some(vec![9u8; 16]));
 }
 
 #[test]
@@ -2984,6 +3525,48 @@ fn all_rows(idx: &crate::index::Index, uuid: &str) -> Vec<Row> {
         })
         .unwrap();
     rows.map(Result::unwrap).collect()
+}
+
+#[test]
+#[cfg(unix)]
+fn agent_stat_paths_answer_aligned_file_directory_and_missing_metadata() {
+    if !local_target_ok() {
+        return;
+    }
+    let e = Estate::new("agent-stat-paths");
+    let dir = e.loc("stats");
+    let file = dir.join("f.bin");
+    write(&file, b"abc");
+    let x = LocalAgent::new();
+    let agent = AgentExec {
+        exec: &x,
+        agent: format!("{LOCAL_AGENT_DIR}/diskghost-agent-test"),
+    };
+    let missing = dir.join("missing.bin");
+    let paths = [
+        file.to_str().unwrap().to_string(),
+        missing.to_str().unwrap().to_string(),
+        dir.to_str().unwrap().to_string(),
+    ];
+    let stats = agent.stat_paths(&paths).unwrap();
+    assert_eq!(stats.len(), 3);
+    let meta = std::fs::metadata(&file).unwrap();
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::MetadataExt;
+        let st = stats[0].expect("file stat");
+        assert_eq!(st.size, 3);
+        assert_eq!(st.mtime_secs, meta.mtime() as u64);
+        assert_eq!(st.dev, meta.dev());
+        assert_eq!(st.ino, meta.ino());
+        assert!(!st.is_dir);
+    }
+    assert_eq!(stats[1], None, "missing input stays aligned as None");
+    assert!(stats[2].is_some_and(|st| st.is_dir));
+    assert!(
+        x.frames.lock().unwrap().iter().any(|f| f["op"] == "stat"),
+        "the request must use protocol stat, not shell probes"
+    );
 }
 
 #[test]

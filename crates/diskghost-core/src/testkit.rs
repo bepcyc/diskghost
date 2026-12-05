@@ -1053,7 +1053,7 @@ impl RemoteExec for FakeHost {
             [path, "agent"] if self.cache.lock().unwrap().contains_key(*path) => {
                 let hello = self.hello.lock().unwrap().clone().unwrap_or_else(|| {
                     serde_json::json!({
-                        "v": 1, "agent": "diskghost", "ver": env!("CARGO_PKG_VERSION"),
+                        "v": crate::agent::PROTOCOL, "agent": "diskghost", "ver": env!("CARGO_PKG_VERSION"),
                         "os": "linux", "arch": "x86_64", "blake3": true
                     })
                     .to_string()
@@ -1088,6 +1088,53 @@ impl RemoteExec for FakeHost {
                             }})
                             .to_string();
                         }
+                    } else if v["op"] == "stat" {
+                        let mut n = 0u64;
+                        for value in v["paths"].as_array().cloned().unwrap_or_default() {
+                            let Some(raw) = value.as_str() else {
+                                continue;
+                            };
+                            let path = self.resolve(raw);
+                            let files = self.files.lock().unwrap();
+                            if let Some(f) = files.get(&path) {
+                                n += 1;
+                                o += &serde_json::json!({"s": {
+                                    "p": raw,
+                                    "s": f.content.len(),
+                                    "m": f.mtime_ns,
+                                    "d": self.dev_at(&path),
+                                    "i": f.ino,
+                                    "dir": false,
+                                    "err": null,
+                                }})
+                                .to_string();
+                            } else if self.dirs.lock().unwrap().contains(&path) {
+                                n += 1;
+                                o += &serde_json::json!({"s": {
+                                    "p": raw,
+                                    "s": 0,
+                                    "m": 0,
+                                    "d": self.dev_at(&path),
+                                    "i": 0,
+                                    "dir": true,
+                                    "err": null,
+                                }})
+                                .to_string();
+                            } else {
+                                o += &serde_json::json!({"s": {
+                                    "p": raw,
+                                    "s": null,
+                                    "m": null,
+                                    "d": null,
+                                    "i": null,
+                                    "dir": null,
+                                    "err": "no such file",
+                                }})
+                                .to_string();
+                            }
+                            o.push('\n');
+                        }
+                        o += &serde_json::json!({"end": {"n": n}}).to_string();
                     } else {
                         o += r#"{"error":{"code":"unknown_op","msg":"fake agent"}}"#;
                     }
