@@ -1047,6 +1047,18 @@ pub(crate) fn is_under(path: &str, mount: &str) -> bool {
         && (mount == "/" || path == mount || path.starts_with(&format!("{mount}/")))
 }
 
+/// The parent of a canonical absolute remote path (`/` has none).
+fn parent_remote_path(path: &str) -> Option<String> {
+    if path == "/" {
+        return None;
+    }
+    match path.rfind('/') {
+        Some(0) => Some("/".to_string()),
+        Some(n) => Some(path[..n].to_string()),
+        None => None,
+    }
+}
+
 /// `rel` (relative, `''` = the base itself) joined to the absolute `base`.
 pub fn join_remote(base: &str, rel: &str) -> String {
     match (base, rel) {
@@ -2453,6 +2465,67 @@ impl Opened<'_> {
         match &self.tier {
             Tier::Agent(_) => HashAlgo::Blake3,
             Tier::Shell(c) => c.hash,
+        }
+    }
+
+    /// The filesystem id the active transport measures at `path`.
+    fn identity_at(&self, path: &str) -> io::Result<Option<String>> {
+        match &self.tier {
+            Tier::Agent(a) => Ok(a.stat_fs(path)?.root.fsid),
+            Tier::Shell(c) => Ok(resolve_root(self.x, c, path)?.fsid),
+        }
+    }
+
+    /// The innermost filesystem-identity boundary containing the scan root,
+    /// when it is strictly inside the visible mountpoint. btrfs gives an
+    /// unmounted subvolume its own statfs id and device number; the released
+    /// GNU-stat shell scanner mistook that boundary for the mountpoint and
+    /// wrote rows relative to it. A same-id remount has no such boundary and
+    /// its mountpoint-relative rows must never be rewritten.
+    pub(crate) fn identity_boundary(&self) -> io::Result<Option<String>> {
+        let Some(target_id) = self.rr.fsid.as_deref() else {
+            return Ok(None);
+        };
+        let Some(mount) = self.rr.mount.as_deref() else {
+            return Ok(None);
+        };
+        if !is_under(&self.rr.root, mount) {
+            return Ok(None);
+        }
+        // Most scan targets are in the same identity as their mountpoint:
+        // one stat proves that there is no inner boundary and avoids walking
+        // every component of a deep scan target.
+        let Some(mount_id) = self.identity_at(mount)? else {
+            return Ok(None);
+        };
+        if mount_id == target_id {
+            return Ok(None);
+        }
+        let mut boundary = self.rr.root.clone();
+        let mut cur = self.rr.root.clone();
+        while cur != mount {
+            let Some(parent) = parent_remote_path(&cur) else {
+                break;
+            };
+            if !is_under(&parent, mount) {
+                break;
+            }
+            let Some(parent_id) = self.identity_at(&parent)? else {
+                // Without proof that the parent is another identity there is
+                // no safe coordinate rewrite.
+                return Ok(None);
+            };
+            if parent_id == target_id {
+                boundary = parent.clone();
+                cur = parent;
+            } else {
+                break;
+            }
+        }
+        if boundary == mount {
+            Ok(None)
+        } else {
+            Ok(Some(boundary))
         }
     }
 

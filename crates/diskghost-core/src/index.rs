@@ -56,8 +56,9 @@
 //! is, like a local one, a filesystem: `host = 'ssh://host'`, uuid
 //! `ssh://host/<fs id>`, `root` = the remote mountpoint of that filesystem,
 //! paths relative to it, the folder given recorded in `scan_roots` relative
-//! to the mountpoint, `dev` 0. So two folders of one remote filesystem share
-//! one row, and a rescan of one folder drops vanished rows only below it.
+//! to the mountpoint, `dev` the remote `st_dev` when the listing transport
+//! reports it (0 only when unknown). So two folders of one remote filesystem
+//! share one row, and a rescan of one folder drops vanished rows only below it.
 //! When the host tells no fs id, or no mountpoint that is a path prefix of
 //! the folder, the uuid is `ssh://host:<folder>`, `root` = the folder, scan
 //! root `''`. Its files are listed and
@@ -1350,13 +1351,16 @@ fn remote_volume_parts(
     }
 }
 
-/// The prefix that moves rows written relative to `old_root` into rows
-/// relative to `new_root` inside the same remote filesystem namespace. The
-/// corrected mount root must be an ancestor of the old coordinate root; if it
-/// is not, rewriting the rows would be a guess and the scan must fail rather
-/// than mix two path coordinate systems in one location.
-fn remote_coordinate_rebase_prefix(old_root: &str, new_root: &str) -> io::Result<Option<String>> {
-    if old_root == new_root {
+/// The mountpoint-relative prefix of a filesystem-identity boundary inside
+/// `new_root`. The boundary is discovered from statfs identity, not inferred
+/// from a previous mountpoint: rows are rewritten only when the current mount
+/// proves that they were written relative to an inner st_dev/statfs boundary
+/// (the released GNU-stat btrfs subvolume case).
+fn remote_coordinate_rebase_prefix(
+    boundary_root: &str,
+    new_root: &str,
+) -> io::Result<Option<String>> {
+    if boundary_root == new_root {
         return Ok(None);
     }
     let ancestor = if new_root == "/" {
@@ -1364,11 +1368,11 @@ fn remote_coordinate_rebase_prefix(old_root: &str, new_root: &str) -> io::Result
     } else {
         format!("{new_root}/")
     };
-    let Some(prefix) = old_root.strip_prefix(&ancestor) else {
+    let Some(prefix) = boundary_root.strip_prefix(&ancestor) else {
         return Err(io::Error::new(
             io::ErrorKind::InvalidData,
             format!(
-                "remote filesystem coordinate changed from {old_root:?} to {new_root:?},                  which is not its ancestor; indexed rows were left unchanged"
+                "remote filesystem boundary {boundary_root:?} is outside its mount root {new_root:?}"
             ),
         ));
     };
@@ -1378,31 +1382,122 @@ fn remote_coordinate_rebase_prefix(old_root: &str, new_root: &str) -> io::Result
     Ok(Some(prefix.to_string()))
 }
 
-/// Rebase existing scan roots and file rows after mountinfo-aware resolution
-/// corrects the root of the same remote filesystem. Released shell scans could
-/// mistake an unmounted btrfs subvolume boundary for its mountpoint; without
-/// this mechanical rebase the old rows would be read against the corrected
-/// mount root as phantom absolute paths.
+/// Whether a mountpoint-relative coordinate is already inside the identity
+/// boundary prefix.
+fn coordinate_within_prefix(path: &str, prefix: &str) -> bool {
+    path == prefix
+        || path
+            .strip_prefix(prefix)
+            .is_some_and(|rest| rest.starts_with('/'))
+}
+
+/// Normalize scan roots and file rows into coordinates relative to the real
+/// mountpoint. Rows already under the boundary prefix are correct and left
+/// untouched; rows outside it are legacy boundary-relative coordinates and
+/// are moved under it. A mixed database can therefore contain both forms at
+/// once. Scan roots are deduplicated after the transformation. File rows that
+/// collide with an already-correct row describe the same logical path: digest
+/// evidence is merged when the inode metadata proves the same file state, and
+/// the duplicate legacy row is then removed instead of violating the primary
+/// key or leaving a phantom coordinate behind.
 fn rebase_remote_coordinate_rows(
     tx: &rusqlite::Transaction<'_>,
     loc: i64,
-    old_root: &str,
+    boundary_root: &str,
     new_root: &str,
 ) -> io::Result<()> {
-    let Some(prefix) = remote_coordinate_rebase_prefix(old_root, new_root)? else {
+    let Some(prefix) = remote_coordinate_rebase_prefix(boundary_root, new_root)? else {
         return Ok(());
     };
+
+    let roots: Vec<String> = {
+        let mut stmt = tx
+            .prepare("SELECT path FROM scan_roots WHERE location_id = ?1")
+            .map_err(db_err)?;
+        let rows = stmt.query_map([loc], |r| r.get(0)).map_err(db_err)?;
+        rows.collect::<Result<Vec<_>, _>>().map_err(db_err)?
+    };
+    let normalized: std::collections::BTreeSet<String> = roots
+        .into_iter()
+        .map(|path| {
+            if coordinate_within_prefix(&path, &prefix) {
+                path
+            } else if path.is_empty() {
+                prefix.clone()
+            } else {
+                format!("{prefix}/{path}")
+            }
+        })
+        .collect();
     tx.execute(
-        "UPDATE scan_roots SET path = CASE WHEN path = '' THEN ?2 ELSE ?2 || '/' || path END          WHERE location_id = ?1",
+        "DELETE FROM scan_roots WHERE location_id = ?1",
+        params![loc],
+    )
+    .map_err(db_err)?;
+    {
+        let mut insert = tx
+            .prepare_cached("INSERT INTO scan_roots (location_id, path) VALUES (?1, ?2)")
+            .map_err(db_err)?;
+        for path in normalized {
+            insert.execute(params![loc, path]).map_err(db_err)?;
+        }
+    }
+
+    // Rows already inside the boundary are correct. Everything else in this
+    // filesystem-identity namespace is legacy boundary-relative evidence.
+    // OR IGNORE keeps the scan atomic when the corrected row already exists;
+    // those conflicts are merged and deleted below.
+    tx.execute(
+        "UPDATE OR IGNORE files SET path = ?2 || '/' || path \
+         WHERE location_id = ?1 \
+           AND NOT (path = ?2 OR substr(path, 1, length(?2) + 1) = ?2 || '/')",
+        params![loc, prefix],
+    )
+    .map_err(db_err)?;
+
+    // The only rows still outside the prefix are duplicates of corrected rows.
+    // Move compatible digest evidence onto the surviving row before deleting
+    // the duplicate. Requiring size, mtime and inode keeps this conservative:
+    // uncertain evidence is simply recomputed by the scan/hash pipeline.
+    tx.execute(
+        "UPDATE files AS keep SET \
+           sample = COALESCE(keep.sample, stale.sample), \
+           full = CASE WHEN keep.full IS NULL THEN stale.full ELSE keep.full END, \
+           algo = CASE WHEN keep.full IS NULL AND stale.full IS NOT NULL \
+                       THEN stale.algo ELSE keep.algo END, \
+           md5 = COALESCE(keep.md5, stale.md5), \
+           sha1 = COALESCE(keep.sha1, stale.sha1), \
+           ctime_ns = COALESCE(keep.ctime_ns, stale.ctime_ns) \
+         FROM files AS stale \
+         WHERE keep.location_id = ?1 \
+           AND stale.location_id = keep.location_id \
+           AND keep.path = ?2 || '/' || stale.path \
+           AND NOT (stale.path = ?2 OR substr(stale.path, 1, length(?2) + 1) = ?2 || '/') \
+           AND stale.size = keep.size \
+           AND stale.mtime_ns = keep.mtime_ns \
+           AND stale.ino = keep.ino \
+           AND stale.ino != 0",
         params![loc, prefix],
     )
     .map_err(db_err)?;
     tx.execute(
-        "UPDATE files SET path = ?2 || '/' || path WHERE location_id = ?1",
+        "DELETE FROM files \
+         WHERE location_id = ?1 \
+           AND NOT (path = ?2 OR substr(path, 1, length(?2) + 1) = ?2 || '/')",
         params![loc, prefix],
     )
     .map_err(db_err)?;
     Ok(())
+}
+
+/// Whether every scan root already lies inside the filesystem-identity
+/// boundary prefix. Correct rows in a plain-fsid identity namespace cannot
+/// be outside that boundary: the boundary is what gives the location its
+/// distinct statfs id in the first place.
+fn scan_roots_outside_coordinate_prefix(roots: &[String], prefix: &str) -> bool {
+    roots
+        .iter()
+        .any(|root| !coordinate_within_prefix(root, prefix))
 }
 
 /// Whether mountpoint-relative `scan_root` covers mountpoint-relative
@@ -1440,6 +1535,37 @@ fn remote_scan_scope_covered(conn: &Connection, uuid: &str, prefix: &str) -> io:
     Ok(scan_roots(conn, loc)?
         .iter()
         .any(|root| scan_root_covers(root, prefix)))
+}
+
+/// Whether the live filesystem proves an inner identity boundary and any
+/// recorded scan root still lies outside it. Such coverage is not usable:
+/// scanning must run so mixed legacy coordinates are normalized before a
+/// positional duplicate search consumes them.
+fn remote_scan_scope_needs_coordinate_repair(
+    conn: &Connection,
+    uuid: &str,
+    opened: &crate::remote::Opened<'_>,
+) -> io::Result<bool> {
+    let loc: Option<i64> = conn
+        .query_row("SELECT id FROM locations WHERE uuid = ?1", [uuid], |r| {
+            r.get(0)
+        })
+        .optional()
+        .map_err(db_err)?;
+    let Some(loc) = loc else {
+        return Ok(false);
+    };
+    let roots = scan_roots(conn, loc)?;
+    let Some(boundary) = opened.identity_boundary()? else {
+        return Ok(false);
+    };
+    let Some(base) = opened.rr.mount.as_deref() else {
+        return Ok(false);
+    };
+    let Some(prefix) = remote_coordinate_rebase_prefix(&boundary, base)? else {
+        return Ok(false);
+    };
+    Ok(scan_roots_outside_coordinate_prefix(&roots, &prefix))
 }
 
 /// Whether opening the transport failed before any remote command could
@@ -1516,6 +1642,7 @@ pub(crate) fn remote_scan_unless_covered_with(
                     remote_volume_parts(&shell_opened.scheme, &shell_opened.host, &shell_opened.rr);
                 if !remote_exposed_subtree_unknown(&shell_opened.rr)
                     && remote_scan_scope_covered(&idx.conn, &uuid, &prefix)?
+                    && !remote_scan_scope_needs_coordinate_repair(&idx.conn, &uuid, &shell_opened)?
                 {
                     return Ok(RemoteIndexOutcome::AlreadyCovered { uuid });
                 }
@@ -1546,6 +1673,7 @@ pub(crate) fn remote_scan_unless_covered_with(
     // conservative location.
     if !remote_exposed_subtree_unknown(&opened.rr)
         && remote_scan_scope_covered(&idx.conn, &uuid, &prefix)?
+        && !remote_scan_scope_needs_coordinate_repair(&idx.conn, &uuid, &opened)?
     {
         return Ok(RemoteIndexOutcome::AlreadyCovered { uuid });
     }
@@ -1627,8 +1755,21 @@ fn scan_opened_remote(
             |r| r.get(0),
         )
         .map_err(db_err)?;
-    if let Some(old_root) = old_root {
-        rebase_remote_coordinate_rows(&tx, loc, &old_root, &base)?;
+    let existing_scan_roots = scan_roots(&tx, loc)?;
+    // A newly inserted location has no rows at all, so there is nothing a
+    // boundary proof could migrate. Existing locations need the proof even
+    // when their root did not change: an interrupted earlier fix may have
+    // left mixed coordinates behind.
+    if old_root.is_some() || !existing_scan_roots.is_empty() {
+        if let Some(boundary) = opened.identity_boundary()? {
+            if let Some(prefix) = remote_coordinate_rebase_prefix(&boundary, &base)? {
+                let coordinate_check = old_root.as_deref() != Some(base.as_str())
+                    || scan_roots_outside_coordinate_prefix(&existing_scan_roots, &prefix);
+                if coordinate_check {
+                    rebase_remote_coordinate_rows(&tx, loc, &boundary, &base)?;
+                }
+            }
+        }
     }
     // The folder given, relative to the mountpoint (as for a local volume).
     tx.execute(

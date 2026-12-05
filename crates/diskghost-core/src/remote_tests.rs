@@ -513,6 +513,351 @@ fn a_plain_fsid_btrfs_scan_rebases_pre_mountinfo_rows_into_the_mount_coordinate(
 }
 
 #[test]
+fn a_same_identity_remount_to_an_ancestor_does_not_rebase_mount_relative_rows() {
+    let target = "/mnt/scan";
+    let file = format!("{target}/shared.bin");
+    let h = FakeHost::linux().with_nested_mount("/mnt", "ed6651e5");
+    let ino = h.put(&file, b"f", T0);
+    let e = Estate::new("remote-remount-ancestor");
+    let uuid = "ssh://dg-test/ed6651e5";
+    e.idx
+        .conn
+        .execute(
+            "INSERT INTO locations (uuid, host, root, online, transport)              VALUES (?1, 'ssh://dg-test', '/mnt/data', 1, 'shell')",
+            [uuid],
+        )
+        .unwrap();
+    let loc: i64 = e
+        .idx
+        .conn
+        .query_row("SELECT id FROM locations WHERE uuid = ?1", [uuid], |r| {
+            r.get(0)
+        })
+        .unwrap();
+    e.idx
+        .conn
+        .execute(
+            "INSERT INTO scan_roots (location_id, path) VALUES (?1, 'scan')",
+            [loc],
+        )
+        .unwrap();
+    e.idx
+        .conn
+        .execute(
+            "INSERT INTO files (location_id, path, size, mtime_ns, dev, ino, seen)              VALUES (?1, 'scan/shared.bin', 1, ?2, 0, ?3, 1)",
+            rusqlite::params![loc, T0 as i64, ino as i64],
+        )
+        .unwrap();
+
+    let sum = e.add_remote("ssh://dg-test//mnt/scan", &h).unwrap();
+    assert_eq!(sum.new, 0);
+    assert_eq!(sum.unchanged, 1);
+    assert_eq!(scan_roots_of(&e, uuid), ["scan"]);
+    let rows: Vec<String> = e
+        .idx
+        .conn
+        .prepare("SELECT path FROM files WHERE location_id = ?1 ORDER BY path")
+        .unwrap()
+        .query_map([loc], |r| r.get(0))
+        .unwrap()
+        .map(|r| r.unwrap())
+        .collect();
+    assert_eq!(rows, ["scan/shared.bin"]);
+}
+
+#[test]
+fn a_same_identity_remount_to_a_sibling_does_not_fail_or_rebase_rows() {
+    let target = "/new/scan";
+    let file = format!("{target}/shared.bin");
+    let h = FakeHost::linux().with_nested_mount("/new", "3a8771ad");
+    let ino = h.put(&file, b"f", T0);
+    let e = Estate::new("remote-remount-sibling");
+    let uuid = "ssh://dg-test/3a8771ad";
+    e.idx
+        .conn
+        .execute(
+            "INSERT INTO locations (uuid, host, root, online, transport)              VALUES (?1, 'ssh://dg-test', '/old', 1, 'shell')",
+            [uuid],
+        )
+        .unwrap();
+    let loc: i64 = e
+        .idx
+        .conn
+        .query_row("SELECT id FROM locations WHERE uuid = ?1", [uuid], |r| {
+            r.get(0)
+        })
+        .unwrap();
+    e.idx
+        .conn
+        .execute(
+            "INSERT INTO scan_roots (location_id, path) VALUES (?1, 'scan')",
+            [loc],
+        )
+        .unwrap();
+    e.idx
+        .conn
+        .execute(
+            "INSERT INTO files (location_id, path, size, mtime_ns, dev, ino, seen)              VALUES (?1, 'scan/shared.bin', 1, ?2, 0, ?3, 1)",
+            rusqlite::params![loc, T0 as i64, ino as i64],
+        )
+        .unwrap();
+
+    let sum = e.add_remote("ssh://dg-test//new/scan", &h).unwrap();
+    assert_eq!(sum.new, 0);
+    assert_eq!(sum.unchanged, 1);
+    assert_eq!(scan_roots_of(&e, uuid), ["scan"]);
+    let count: i64 = e
+        .idx
+        .conn
+        .query_row(
+            "SELECT COUNT(*) FROM files WHERE location_id = ?1 AND path = 'scan/shared.bin'",
+            [loc],
+            |r| r.get(0),
+        )
+        .unwrap();
+    assert_eq!(count, 1);
+}
+
+#[test]
+fn a_btrfs_identity_boundary_rebase_does_not_depend_on_the_old_mount_path() {
+    let scan = "/new/vol";
+    let target = format!("{scan}/indexed");
+    let file = format!("{target}/shared.bin");
+    let h = FakeHost::linux()
+        .with_mount(Some("/"))
+        .with_gnu_stat_mount_for_test(scan)
+        .with_fsid_under_for_test(scan, "b7f5ca11")
+        .with_dev_under_for_test(scan, 200);
+    let ino = h.put(&file, b"f", T0);
+    let e = Estate::new("remote-btrfs-rebase-remounted-boundary");
+    let uuid = "ssh://dg-test/b7f5ca11";
+    e.idx
+        .conn
+        .execute(
+            "INSERT INTO locations (uuid, host, root, online, transport)              VALUES (?1, 'ssh://dg-test', '/old/vol', 1, 'shell')",
+            [uuid],
+        )
+        .unwrap();
+    let loc: i64 = e
+        .idx
+        .conn
+        .query_row("SELECT id FROM locations WHERE uuid = ?1", [uuid], |r| {
+            r.get(0)
+        })
+        .unwrap();
+    e.idx
+        .conn
+        .execute(
+            "INSERT INTO scan_roots (location_id, path) VALUES (?1, 'indexed')",
+            [loc],
+        )
+        .unwrap();
+    e.idx
+        .conn
+        .execute(
+            "INSERT INTO files (location_id, path, size, mtime_ns, dev, ino, seen)              VALUES (?1, 'indexed/shared.bin', 1, ?2, 0, ?3, 1)",
+            rusqlite::params![loc, T0 as i64, ino as i64],
+        )
+        .unwrap();
+
+    let sum = e
+        .add_remote(&format!("ssh://dg-test/{target}"), &h)
+        .unwrap();
+    assert_eq!(sum.new, 0);
+    assert_eq!(sum.unchanged, 1);
+    assert_eq!(scan_roots_of(&e, uuid), ["new/vol/indexed"]);
+    let rows: Vec<String> = e
+        .idx
+        .conn
+        .prepare("SELECT path FROM files WHERE location_id = ?1 ORDER BY path")
+        .unwrap()
+        .query_map([loc], |r| r.get(0))
+        .unwrap()
+        .map(|r| r.unwrap())
+        .collect();
+    assert_eq!(rows, ["new/vol/indexed/shared.bin"]);
+}
+
+#[test]
+fn a_mixed_coordinate_btrfs_scan_merges_the_legacy_duplicate_row() {
+    let scan = "/storage/remote";
+    let target = format!("{scan}/indexed");
+    let file = format!("{target}/shared.bin");
+    let h = FakeHost::linux()
+        .with_mount(Some("/"))
+        .with_gnu_stat_mount_for_test(scan)
+        .with_fsid_under_for_test(scan, "b7f5ca11")
+        .with_dev_under_for_test(scan, 200);
+    let ino = h.put(&file, b"f", T0);
+    let e = Estate::new("remote-btrfs-mixed-coordinate");
+    let uuid = "ssh://dg-test/b7f5ca11";
+    e.idx
+        .conn
+        .execute(
+            "INSERT INTO locations (uuid, host, root, online, transport)              VALUES (?1, 'ssh://dg-test', '/', 1, 'shell')",
+            [uuid],
+        )
+        .unwrap();
+    let loc: i64 = e
+        .idx
+        .conn
+        .query_row("SELECT id FROM locations WHERE uuid = ?1", [uuid], |r| {
+            r.get(0)
+        })
+        .unwrap();
+    for root in ["indexed", "storage/remote/indexed"] {
+        e.idx
+            .conn
+            .execute(
+                "INSERT INTO scan_roots (location_id, path) VALUES (?1, ?2)",
+                rusqlite::params![loc, root],
+            )
+            .unwrap();
+    }
+    e.idx
+        .conn
+        .execute(
+            "INSERT INTO files (location_id, path, size, mtime_ns, dev, ino, algo, full, seen)              VALUES (?1, 'indexed/shared.bin', 1, ?2, 0, ?3, 'md5', ?4, 1)",
+            rusqlite::params![loc, T0 as i64, ino as i64, vec![7u8; 16]],
+        )
+        .unwrap();
+    e.idx
+        .conn
+        .execute(
+            "INSERT INTO files (location_id, path, size, mtime_ns, dev, ino, algo, full, seen)              VALUES (?1, 'storage/remote/indexed/shared.bin', 1, ?2, 0, ?3, 'blake3', NULL, 2)",
+            rusqlite::params![loc, T0 as i64, ino as i64],
+        )
+        .unwrap();
+
+    let outcome = crate::index::remote_scan_unless_covered_with(
+        &e.idx,
+        &format!("ssh://dg-test/{target}"),
+        &h,
+        AgentMode::Never,
+        None,
+        &Progress::default(),
+    )
+    .unwrap();
+    let sum = match outcome {
+        crate::index::RemoteIndexOutcome::Indexed(scan) => *scan,
+        crate::index::RemoteIndexOutcome::AlreadyCovered { uuid } => {
+            panic!("mixed-coordinate coverage was accepted for {uuid}")
+        }
+    };
+    assert_eq!(sum.new, 0);
+    assert_eq!(sum.unchanged, 1);
+    assert_eq!(scan_roots_of(&e, uuid), ["storage/remote/indexed"]);
+    let row: (String, Vec<u8>, String) = e
+        .idx
+        .conn
+        .query_row(
+            "SELECT path, full, algo FROM files WHERE location_id = ?1",
+            [loc],
+            |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
+        )
+        .unwrap();
+    assert_eq!(
+        row,
+        (
+            "storage/remote/indexed/shared.bin".to_string(),
+            vec![7u8; 16],
+            "md5".to_string()
+        ),
+        "the surviving corrected row must keep compatible legacy digest evidence"
+    );
+    let count: i64 = e
+        .idx
+        .conn
+        .query_row(
+            "SELECT COUNT(*) FROM files WHERE location_id = ?1",
+            [loc],
+            |r| r.get(0),
+        )
+        .unwrap();
+    assert_eq!(count, 1);
+}
+
+#[test]
+fn a_mixed_coordinate_btrfs_scan_rebases_non_conflicting_legacy_scan_roots() {
+    let scan = "/storage/remote";
+    let target = format!("{scan}/indexed");
+    let other = format!("{scan}/other");
+    let h = FakeHost::linux()
+        .with_mount(Some("/"))
+        .with_gnu_stat_mount_for_test(scan)
+        .with_fsid_under_for_test(scan, "b7f5ca11")
+        .with_dev_under_for_test(scan, 200);
+    h.put(&format!("{target}/shared.bin"), b"f", T0);
+    let other_ino = h.put(&format!("{other}/other.bin"), b"o", T0);
+    let e = Estate::new("remote-btrfs-mixed-nonconflict");
+    let uuid = "ssh://dg-test/b7f5ca11";
+    e.idx
+        .conn
+        .execute(
+            "INSERT INTO locations (uuid, host, root, online, transport)              VALUES (?1, 'ssh://dg-test', '/', 1, 'shell')",
+            [uuid],
+        )
+        .unwrap();
+    let loc: i64 = e
+        .idx
+        .conn
+        .query_row("SELECT id FROM locations WHERE uuid = ?1", [uuid], |r| {
+            r.get(0)
+        })
+        .unwrap();
+    for root in ["other", "storage/remote/indexed"] {
+        e.idx
+            .conn
+            .execute(
+                "INSERT INTO scan_roots (location_id, path) VALUES (?1, ?2)",
+                rusqlite::params![loc, root],
+            )
+            .unwrap();
+    }
+    e.idx
+        .conn
+        .execute(
+            "INSERT INTO files (location_id, path, size, mtime_ns, dev, ino, seen)              VALUES (?1, 'other/other.bin', 1, ?2, 0, ?3, 1)",
+            rusqlite::params![loc, T0 as i64, other_ino as i64],
+        )
+        .unwrap();
+
+    let outcome = crate::index::remote_scan_unless_covered_with(
+        &e.idx,
+        &format!("ssh://dg-test/{target}"),
+        &h,
+        AgentMode::Never,
+        None,
+        &Progress::default(),
+    )
+    .unwrap();
+    assert!(matches!(
+        outcome,
+        crate::index::RemoteIndexOutcome::Indexed(_)
+    ));
+    assert_eq!(
+        scan_roots_of(&e, uuid),
+        ["storage/remote/indexed", "storage/remote/other"]
+    );
+    let rows: Vec<String> = e
+        .idx
+        .conn
+        .prepare("SELECT path FROM files WHERE location_id = ?1 ORDER BY path")
+        .unwrap()
+        .query_map([loc], |r| r.get(0))
+        .unwrap()
+        .map(|r| r.unwrap())
+        .collect();
+    assert_eq!(
+        rows,
+        [
+            "storage/remote/indexed/shared.bin",
+            "storage/remote/other/other.bin"
+        ]
+    );
+}
+
+#[test]
 fn btrfs_subvolume_availability_is_probed_at_a_scan_root_not_the_parent_mount() {
     let scan = "/storage/remote";
     let mut h = FakeHost::linux()
