@@ -4805,6 +4805,79 @@ fn whole_second_fallback_scan_evidence_never_keeps_a_current_rows_digest() {
 }
 
 #[test]
+fn scanning_one_remote_hardlink_invalidates_and_rehashes_every_alias() {
+    let scan = "/storage/remote";
+    let inside_target = format!("{scan}/zscan");
+    let outside = format!("{scan}/aoutside/shared.bin");
+    let inside = format!("{inside_target}/shared.bin");
+    let mut h = FakeHost::linux();
+    h.printf = false;
+    let second = T0 / 1_000_000_000 * 1_000_000_000;
+    let ino = h.put(&outside, b"aaaa", second + 100_000_000);
+    h.put_ino(&inside, b"aaaa", second + 100_000_000, ino);
+
+    let e = Estate::new("remote-hardlink-alias-evidence");
+    write(&e.loc("lv").join("shared.bin"), b"aaaa");
+    e.add("lv");
+    let root_url = format!("ssh://dg-test/{scan}");
+    let first = crate::index::remote_scan_with(
+        &e.idx,
+        &root_url,
+        &h,
+        AgentMode::Never,
+        None,
+        &Progress::default(),
+    )
+    .unwrap();
+    assert_eq!((first.new, first.hashed), (2, Some(2)));
+
+    // FakeHost keeps independent byte arrays for the two names; updating both
+    // here models the one inode they share. The targeted scan below sees only
+    // `zscan`, so `aoutside` must be reconciled through physical-inode evidence.
+    h.put_ino(&outside, b"bbbb", second + 200_000_000, ino);
+    h.put_ino(&inside, b"bbbb", second + 200_000_000, ino);
+    let zscan_url = format!("ssh://dg-test/{inside_target}");
+    let second_scan = crate::index::remote_scan_with(
+        &e.idx,
+        &zscan_url,
+        &h,
+        AgentMode::Never,
+        None,
+        &Progress::default(),
+    )
+    .unwrap();
+    assert_eq!(second_scan.changed, 1);
+    assert_eq!(second_scan.unchanged, 0);
+
+    let fresh = FakeHost::digest("b3sum", b"bbbb");
+    let mut st = e
+        .idx
+        .conn
+        .prepare(
+            "SELECT path, full FROM files WHERE path LIKE 'storage/remote/%/shared.bin' ORDER BY path",
+        )
+        .unwrap();
+    let rows: Vec<(String, Option<Vec<u8>>)> = st
+        .query_map([], |r| Ok((r.get(0)?, r.get(1)?)))
+        .unwrap()
+        .map(Result::unwrap)
+        .collect();
+    assert_eq!(rows.len(), 2, "{rows:?}");
+    assert!(
+        rows.iter().all(|(_, d)| d.as_ref() == Some(&fresh)),
+        "every alias of the rewritten inode must carry the fresh digest: {rows:?}"
+    );
+    let report = e.report(&crate::index_report::IndexReportOptions {
+        min_size: 1,
+        ..Default::default()
+    });
+    assert!(
+        report.groups.is_empty(),
+        "no stale alias digest may form a phantom duplicate: {report:#?}"
+    );
+}
+
+#[test]
 fn whole_second_shell_stat_collision_is_not_positive_coordinate_evidence() {
     let scan = "/storage/remote";
     let trigger = format!("{scan}/trigger");

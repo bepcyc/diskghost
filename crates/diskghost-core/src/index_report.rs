@@ -436,9 +436,17 @@ pub(crate) fn compute_groups(
         let undecidable_here = classed
             .iter()
             .all(|&p| phys[p].remote || !phys[p].available);
+        let mut cannot_compare: BTreeSet<usize> = members
+            .iter()
+            .copied()
+            .filter(|&p| evidence_conflict(&phys[p]))
+            .collect();
         if algos.len() > 1 && undecidable_here {
-            grouped.extend(&classed);
-            unverifiable.push((size, classed));
+            cannot_compare.extend(classed);
+        }
+        if !cannot_compare.is_empty() {
+            grouped.extend(&cannot_compare);
+            unverifiable.push((size, cannot_compare.into_iter().collect()));
         }
     }
 
@@ -811,10 +819,49 @@ pub(crate) struct Phys {
     pub(crate) alt: Option<(HashAlgo, Vec<u8>)>,
     /// Further whole-file digests computed for cross-algorithm comparison.
     pub(crate) extra: BTreeMap<HashAlgo, Vec<u8>>,
+    /// Two indexed names of this inode carried contradictory evidence. One
+    /// side is necessarily stale, and row order must never choose a winner.
+    pub(crate) sample_conflict: bool,
+    pub(crate) full_conflict: bool,
+    pub(crate) alt_conflict: bool,
+    pub(crate) extra_conflicts: BTreeSet<HashAlgo>,
     pub(crate) available: bool,
     /// On a remote host.
     pub(crate) remote: bool,
     pub(crate) excluded: bool,
+}
+
+fn merge_digest32(slot: &mut Option<[u8; 32]>, conflict: &mut bool, evidence: Option<[u8; 32]>) {
+    let Some(new) = evidence else { return };
+    if *conflict {
+        *slot = None;
+    } else if slot.is_some_and(|old| old != new) {
+        *slot = None;
+        *conflict = true;
+    } else if slot.is_none() {
+        *slot = Some(new);
+    }
+}
+
+fn merge_alt_digest(
+    slot: &mut Option<(HashAlgo, Vec<u8>)>,
+    conflict: &mut bool,
+    evidence: &Option<(HashAlgo, Vec<u8>)>,
+) {
+    let Some((algo, digest)) = evidence else {
+        return;
+    };
+    if *conflict {
+        *slot = None;
+    } else if slot
+        .as_ref()
+        .is_some_and(|(old_algo, old_digest)| old_algo != algo || old_digest != digest)
+    {
+        *slot = None;
+        *conflict = true;
+    } else if slot.is_none() {
+        *slot = Some((*algo, digest.clone()));
+    }
 }
 
 /// The algorithm a physical file can be compared under: its digest's, or
@@ -869,6 +916,10 @@ pub(crate) fn filesystem_of(uuid: &str) -> &str {
     }
 }
 
+fn evidence_conflict(ph: &Phys) -> bool {
+    ph.sample_conflict || ph.full_conflict || ph.alt_conflict || !ph.extra_conflicts.is_empty()
+}
+
 fn physical(locs: &[Loc], rows: &[Row]) -> Vec<Phys> {
     let mut at: HashMap<(&str, u64, u64, &str), usize> = HashMap::new();
     let mut out: Vec<Phys> = Vec::new();
@@ -891,13 +942,19 @@ fn physical(locs: &[Loc], rows: &[Row]) -> Vec<Phys> {
                 let ph = &mut out[p];
                 ph.rows.push(i);
                 ph.available |= available;
-                ph.sample = ph.sample.or(r.sample);
-                ph.full = ph.full.or(r.full);
-                if ph.alt.is_none() {
-                    ph.alt = r.alt.clone();
-                }
+                let (sample, full, alt) = (r.sample, r.full, r.alt.clone());
+                merge_digest32(&mut ph.sample, &mut ph.sample_conflict, sample);
+                merge_digest32(&mut ph.full, &mut ph.full_conflict, full);
+                merge_alt_digest(&mut ph.alt, &mut ph.alt_conflict, &alt);
                 for (a, d) in &r.extra {
-                    ph.extra.entry(*a).or_insert_with(|| d.clone());
+                    if ph.extra_conflicts.contains(a) {
+                        ph.extra.remove(a);
+                    } else if ph.extra.get(a).is_some_and(|old| old != d) {
+                        ph.extra.remove(a);
+                        ph.extra_conflicts.insert(*a);
+                    } else {
+                        ph.extra.entry(*a).or_insert_with(|| d.clone());
+                    }
                 }
             }
             None => {
@@ -909,11 +966,28 @@ fn physical(locs: &[Loc], rows: &[Row]) -> Vec<Phys> {
                     full: r.full,
                     alt: r.alt.clone(),
                     extra: r.extra.clone(),
+                    sample_conflict: false,
+                    full_conflict: false,
+                    alt_conflict: false,
+                    extra_conflicts: BTreeSet::new(),
                     available,
                     remote: locs[r.loc].remote,
                     excluded: false,
                 });
             }
+        }
+    }
+    // A contradiction in any digest means at least one alias row is stale.
+    // Consistency of another field is not freshness evidence: both rows may
+    // have been written before the same mutation. Withdraw the whole physical
+    // file from comparison rather than letting row order or a second field
+    // resurrect evidence the conflict already disproved.
+    for ph in &mut out {
+        if evidence_conflict(ph) {
+            ph.sample = None;
+            ph.full = None;
+            ph.alt = None;
+            ph.extra.clear();
         }
     }
     // Representative: a reachable name first, then by path.
@@ -1302,6 +1376,7 @@ fn group_bucket(phys: &[Phys], members: &[usize]) -> Vec<Draft> {
             ph.full.is_none()
                 && ph.alt.is_none()
                 && ph.extra.is_empty()
+                && !evidence_conflict(ph)
                 && (!ph.available || ph.remote)
         })
         .collect();
@@ -1767,6 +1842,64 @@ mod tests {
             .iter()
             .any(|c| c.location_uuid == "adb://serial:/storage"));
         assert!(r.unverifiable.is_empty(), "{:#?}", r.unverifiable);
+    }
+
+    #[test]
+    fn conflicting_hardlink_alias_digests_are_unverifiable_in_either_order() {
+        for (label, first_path, first_bytes, second_path, second_bytes) in [
+            (
+                "stale-first",
+                "aoutside/shared.bin",
+                b"aaaa" as &[u8],
+                "zscan/shared.bin",
+                b"bbbb" as &[u8],
+            ),
+            (
+                "fresh-first",
+                "ascan/shared.bin",
+                b"bbbb" as &[u8],
+                "zzoutside/shared.bin",
+                b"aaaa" as &[u8],
+            ),
+        ] {
+            let e = Estate::new(label);
+            write(&e.loc("A").join("aaaa.bin"), b"aaaa");
+            write(&e.loc("A").join("bbbb.bin"), b"bbbb");
+            e.add("A");
+            e.idx
+                .conn
+                .execute(
+                    "INSERT INTO locations (uuid, host, root, online, last_seen) \
+                     VALUES ('ssh://dg-test/a1b2c3d4', 'ssh://dg-test', '/storage', 1, 1)",
+                    [],
+                )
+                .unwrap();
+            let loc = e.idx.conn.last_insert_rowid();
+            for (path, bytes, seen) in
+                [(first_path, first_bytes, 1), (second_path, second_bytes, 2)]
+            {
+                e.idx
+                    .conn
+                    .execute(
+                        "INSERT INTO files (location_id, path, size, mtime_ns, dev, ino, algo, full, seen, coordinate_version) \
+                         VALUES (?1, ?2, 4, 100, 31, 777, 'md5', ?3, ?4, 1)",
+                        rusqlite::params![loc, path, md5::compute(bytes).0.to_vec(), seen],
+                    )
+                    .unwrap();
+            }
+            let r = e.report(&Estate::opts());
+            assert!(
+                r.groups.is_empty(),
+                "{label}: contradictory evidence for one inode chose a winner by row order: {:#?}",
+                r.groups
+            );
+            assert_eq!(r.unverifiable.len(), 1, "{label}: {r:#?}");
+            assert_eq!(r.unverifiable[0].copies.len(), 1, "{label}: {r:#?}");
+            assert_eq!(
+                r.unverifiable[0].copies[0].hash, None,
+                "{label}: conflicted evidence must not survive as a digest: {r:#?}"
+            );
+        }
     }
 
     #[test]

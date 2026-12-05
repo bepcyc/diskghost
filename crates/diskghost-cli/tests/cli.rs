@@ -1201,6 +1201,7 @@ mod unix {
          [ \"$1\" = \"--\" ] && shift\n\
          host=$1; shift\n\
          if [ -e \"$FAKE_SSH_DOWN\" ]; then echo \"ssh: connect to host $host port 22: Connection refused\" >&2; exit 255; fi\n\
+         if [ -n \"$FAKE_REMOTE_BIN\" ]; then PATH=\"$FAKE_REMOTE_BIN:/usr/bin:/bin\"; export PATH; fi\n\
          exec sh -c \"$1\"\n",
     )
     .unwrap();
@@ -1234,17 +1235,19 @@ mod unix {
     fn remote_cmd(d: &std::path::Path, args: &[&str]) -> std::process::Output {
         // The "remote" home is the scratch dir: an agent upload lands in
         // <scratch>/home/.cache/diskghost, never in the real home.
-        Command::new(bin())
-            .env("HOME", d.join("home"))
+        let mut cmd = Command::new(bin());
+        cmd.env("HOME", d.join("home"))
             .env("XDG_DATA_HOME", d.join("home/.local/share"))
             .env("XDG_STATE_HOME", d.join("home/.local/state"))
             .env("DISKGHOST_SSH", d.join("fake-ssh"))
             .env("DISKGHOST_ADB", d.join("fake-adb"))
             .env("FAKE_SSH_DOWN", d.join("host-down"))
-            .env("FAKE_ADB_DOWN", d.join("adb-down"))
-            .args(args)
-            .output()
-            .expect("run diskghost")
+            .env("FAKE_ADB_DOWN", d.join("adb-down"));
+        let remote_bin = d.join("remote-bin");
+        if remote_bin.is_dir() {
+            cmd.env("FAKE_REMOTE_BIN", remote_bin);
+        }
+        cmd.args(args).output().expect("run diskghost")
     }
 
     #[cfg(target_os = "linux")] // fsid form depends on the host's GNU df/mountinfo; macOS resolves /var→/private/var
@@ -1690,6 +1693,156 @@ mod unix {
         assert_eq!(groups.len(), 1, "{r:#}");
         assert_eq!(groups[0]["unique_copies"], 2, "{r:#}");
         std::fs::remove_dir_all(&d).ok();
+    }
+
+    #[cfg(target_os = "linux")]
+    fn remote_hardlink_stale_alias_case(label: &str, outside_name: &str, scan_name: &str) {
+        use std::os::unix::fs::PermissionsExt;
+        use std::time::{Duration, SystemTime};
+
+        let d = scratch(label);
+        fake_ssh(&d);
+        let remote_bin = d.join("remote-bin");
+        std::fs::create_dir_all(&remote_bin).unwrap();
+        let find = remote_bin.join("find");
+        std::fs::write(
+            &find,
+            "#!/bin/sh\n\
+             case \" $* \" in\n\
+               *\" -printf \"*) echo 'find: -printf disabled by the hardlink regression' >&2; exit 1 ;;\n\
+             esac\n\
+             exec /usr/bin/find \"$@\"\n",
+        )
+        .unwrap();
+        std::fs::set_permissions(&find, std::fs::Permissions::from_mode(0o755)).unwrap();
+
+        let remote = std::fs::canonicalize(&d).unwrap().join("remote");
+        let outside_dir = remote.join(outside_name);
+        let inside_dir = remote.join(scan_name);
+        let local = d.join("local");
+        std::fs::create_dir_all(&outside_dir).unwrap();
+        std::fs::create_dir_all(&inside_dir).unwrap();
+        std::fs::create_dir_all(&local).unwrap();
+        let outside = outside_dir.join("shared.bin");
+        let inside = inside_dir.join("shared.bin");
+        std::fs::write(&outside, b"aaaa").unwrap();
+        std::fs::hard_link(&outside, &inside).unwrap();
+        std::fs::write(local.join("shared.bin"), b"aaaa").unwrap();
+        let sec = 1_700_000_000;
+        let set_time = |nanos: u32| {
+            std::fs::File::options()
+                .write(true)
+                .open(&inside)
+                .unwrap()
+                .set_modified(SystemTime::UNIX_EPOCH + Duration::new(sec, nanos))
+                .unwrap();
+        };
+        set_time(100_000_000);
+
+        let db = d.join("index.db");
+        let db_arg = db.to_str().unwrap();
+        let root_url = format!("ssh://fakehost/{}", remote.display());
+        let scan_url = format!("ssh://fakehost/{}", inside_dir.display());
+        for path in [local.to_str().unwrap(), root_url.as_str()] {
+            let out = remote_cmd(
+                &d,
+                &["index", "--db", db_arg, "add", "--agent", "never", path],
+            );
+            assert!(
+                out.status.success(),
+                "index {path}: {}",
+                String::from_utf8_lossy(&out.stderr)
+            );
+        }
+        let digests = || {
+            let conn = rusqlite::Connection::open(&db).unwrap();
+            let mut st = conn
+                .prepare(
+                    "SELECT path, full FROM files WHERE algo = 'md5' AND path LIKE '%shared.bin' ORDER BY path",
+                )
+                .unwrap();
+            st.query_map([], |r| {
+                Ok((r.get::<_, String>(0)?, r.get::<_, Option<Vec<u8>>>(1)?))
+            })
+            .unwrap()
+            .map(Result::unwrap)
+            .collect::<Vec<_>>()
+        };
+        let before = digests();
+        assert_eq!(before.len(), 2, "{before:?}");
+        assert!(before.iter().all(|(_, d)| d.is_some()), "{before:?}");
+        assert_eq!(before[0].1, before[1].1, "{before:?}");
+
+        std::fs::write(&inside, b"bbbb").unwrap();
+        set_time(200_000_000);
+        let out = remote_cmd(
+            &d,
+            &[
+                "index", "--db", db_arg, "add", "--agent", "never", &scan_url,
+            ],
+        );
+        assert!(
+            out.status.success(),
+            "targeted hardlink scan: {}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+        let after = digests();
+        assert_eq!(after.len(), 2, "{after:?}");
+        assert!(after.iter().all(|(_, d)| d.is_some()), "{after:?}");
+        assert_eq!(
+            after[0].1, after[1].1,
+            "aliases of one inode must share one digest: {after:?}"
+        );
+        assert_ne!(
+            after[0].1, before[0].1,
+            "the fresh bytes were not rehashed: before={before:?} after={after:?}"
+        );
+
+        for args in [
+            vec![
+                "dupes", "--index", "--db", db_arg, "--min-mb", "0", "--json",
+            ],
+            vec![
+                "dupes",
+                "--db",
+                db_arg,
+                "--min-mb",
+                "0",
+                "--json",
+                "--agent",
+                "never",
+                scan_url.as_str(),
+            ],
+        ] {
+            let out = remote_cmd(&d, &args);
+            assert!(
+                out.status.success(),
+                "{args:?}: {}",
+                String::from_utf8_lossy(&out.stderr)
+            );
+            let err = String::from_utf8_lossy(&out.stderr);
+            assert!(
+                err.is_empty(),
+                "successful --json output must keep stderr empty: {err}"
+            );
+            let r: serde_json::Value = serde_json::from_slice(&out.stdout).unwrap();
+            assert!(
+                r["groups"].as_array().unwrap().is_empty(),
+                "{args:?} manufactured a phantom duplicate: {r:#}"
+            );
+        }
+        std::fs::remove_dir_all(&d).ok();
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn dupes_of_one_remote_hardlink_never_uses_a_stale_alias_digest() {
+        for (label, outside_name, scan_name) in [
+            ("dupes-ssh-hardlink-stale-first", "aoutside", "zscan"),
+            ("dupes-ssh-hardlink-fresh-first", "zzoutside", "ascan"),
+        ] {
+            remote_hardlink_stale_alias_case(label, outside_name, scan_name);
+        }
     }
 
     #[cfg(target_os = "linux")]

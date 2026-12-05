@@ -2108,6 +2108,14 @@ fn scan_opened_remote(
                  full = NULL, md5 = NULL, sha1 = NULL, algo = 'blake3', seen = ?7, coordinate_version = ?8 WHERE location_id = ?1 AND path = ?2",
             )
             .map_err(db_err)?;
+        let mut reset_links = tx
+            .prepare_cached(
+                "UPDATE files SET size = ?2, mtime_ns = ?3, dev = ?4, ino = ?5, sample = NULL, \
+                 full = NULL, md5 = NULL, sha1 = NULL, algo = 'blake3' \
+                 WHERE location_id = ?1 AND dev = ?4 AND ino = ?5 AND ino <> 0 AND coordinate_version <> 0",
+            )
+            .map_err(db_err)?;
+        let mut invalidated_links = Vec::new();
         for f in &listing.files {
             if progress.cancelled() {
                 break;
@@ -2170,9 +2178,15 @@ fn scan_opened_remote(
                             COORDINATE_VERSION_CURRENT
                         ])
                         .map_err(db_err)?;
+                    invalidated_links.push((size, mtime, dev, ino));
                     sum.changed += 1;
                 }
             }
+        }
+        for (size, mtime, dev, ino) in invalidated_links {
+            reset_links
+                .execute(params![loc, size, mtime, dev, ino])
+                .map_err(db_err)?;
         }
     }
     sum.complete = listing.complete && !progress.cancelled();
@@ -2250,6 +2264,13 @@ fn scan_opened_remote(
                  AND size = ?5 AND mtime_ns = ?6 AND dev = ?7 AND ino = ?8",
             )
             .map_err(db_err)?;
+        let mut set_links = tx
+            .prepare_cached(
+                "UPDATE files SET size = ?4, mtime_ns = ?5, full = ?6, algo = ?7, sample = NULL, \
+                 md5 = NULL, sha1 = NULL WHERE location_id = ?1 AND dev = ?2 AND ino = ?3 \
+                 AND ino <> 0 AND coordinate_version <> 0",
+            )
+            .map_err(db_err)?;
         for (i, ((path, size, mtime, dev, ino), d)) in pending.iter().zip(digests).enumerate() {
             // The agent and trailing shell-unsafe paths had no batch callback.
             if i >= processed {
@@ -2257,9 +2278,15 @@ fn scan_opened_remote(
                 progress.bytes.fetch_add(*size as u64, Ordering::Relaxed);
             }
             if let Some(d) = d {
-                hashed += set
+                let updated = set
                     .execute(params![loc, path, d, algo.as_str(), size, mtime, dev, ino])
                     .map_err(db_err)? as u64;
+                hashed += updated;
+                if updated != 0 {
+                    set_links
+                        .execute(params![loc, dev, ino, size, mtime, d, algo.as_str()])
+                        .map_err(db_err)?;
+                }
             }
         }
     }
