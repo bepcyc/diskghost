@@ -611,7 +611,7 @@ impl Index {
     /// locations are probed as usual.
     pub fn status_without_remote_probe(&self) -> io::Result<Vec<LocationStatus>> {
         self.status_with(&Probe {
-            remote_online: &|_, _, _, _| false,
+            remote_online: &|_, _, _, _, _| false,
             ..Probe::REAL
         })
     }
@@ -657,13 +657,12 @@ impl Index {
             let (uuid, host, role, root, last_seen, files, bytes, id, transport) =
                 row.map_err(db_err)?;
             let root = PathBuf::from(root);
-            let roots = scan_roots(&self.conn, id)?
-                .iter()
-                .map(|rel| under(&root, rel))
-                .collect();
+            let scan_roots = scan_roots(&self.conn, id)?;
+            let roots = scan_roots.iter().map(|rel| under(&root, rel)).collect();
             let online = if crate::remote::is_remote_host(&host) {
-                root.to_str()
-                    .is_some_and(|r| (probe.remote_online)(&host, r, &uuid, &transport))
+                root.to_str().is_some_and(|r| {
+                    (probe.remote_online)(&host, r, &scan_roots, &uuid, &transport)
+                })
             } else {
                 (probe.online)(&root, &uuid)
             };
@@ -1126,9 +1125,9 @@ pub(crate) struct Probe<'a> {
     pub(crate) rotational: &'a dyn Fn(&Path) -> bool,
     /// Told every file whose content is read.
     pub(crate) on_read: &'a (dyn Fn(&Path) + Sync),
-    /// Whether a remote location (`host` column, root, uuid, scan transport)
-    /// is reachable now.
-    pub(crate) remote_online: &'a dyn Fn(&str, &str, &str, &str) -> bool,
+    /// Whether a remote location (`host` column, location root, scan roots
+    /// relative to that root, uuid, scan transport) is reachable now.
+    pub(crate) remote_online: &'a RemoteOnlineFn<'a>,
     /// Runs `zfs` with these arguments (the ZFS delta only).
     pub(crate) zfs: &'a dyn Fn(&[String]) -> io::Result<String>,
     /// Link count of a file inside a snapshot (`<mnt>/.zfs/snapshot/…`).
@@ -1146,6 +1145,9 @@ pub(crate) struct Probe<'a> {
     /// (tree search; CAP_SYS_ADMIN).
     pub(crate) btrfs_changed: &'a ChangedFn<'a>,
 }
+
+/// [`Probe::remote_online`].
+pub(crate) type RemoteOnlineFn<'a> = dyn Fn(&str, &str, &[String], &str, &str) -> bool + 'a;
 
 /// [`Probe::btrfs_changed`].
 pub(crate) type ChangedFn<'a> =
@@ -1168,7 +1170,7 @@ impl Probe<'static> {
         cow: &is_cow_fs,
         rotational: &crate::rotational::is_rotational,
         on_read: &no_read,
-        remote_online: &crate::remote::ssh_online_transport,
+        remote_online: &crate::remote::ssh_online_transport_scan_roots,
         zfs: &crate::zfs::run_zfs,
         snap_nlink: &snap_nlink,
         cap_sys_admin: &crate::xfs::has_cap_sys_admin,
@@ -1661,27 +1663,29 @@ fn scan_opened_remote(
     // location `<fsid>@mount:<scan root>` for the same filesystem. Once the
     // same root resolves to its real namespace, that exact superseded row is
     // index debris and is removed; file bytes are never touched.
-    if let Some(fsid) = rr.fsid.as_deref() {
-        let legacy = format!(
-            "{scheme}://{host}/{fsid}@mount:{}",
-            crate::mountinfo::encode_path_bytes(rr.root.as_bytes())
-        );
-        if legacy != uuid {
-            let old: Option<(i64, String, String)> = idx
-                .conn
-                .query_row(
-                    "SELECT id, root, host FROM locations WHERE uuid = ?1",
-                    [&legacy],
-                    |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
-                )
-                .optional()
-                .map_err(db_err)?;
-            if old.is_some_and(|(_, root, old_host)| {
-                root == rr.root && old_host == format!("{scheme}://{host}")
-            }) {
-                idx.conn
-                    .execute("DELETE FROM locations WHERE uuid = ?1", [&legacy])
+    if sum.complete {
+        if let Some(fsid) = rr.fsid.as_deref() {
+            let legacy = format!(
+                "{scheme}://{host}/{fsid}@mount:{}",
+                crate::mountinfo::encode_path_bytes(rr.root.as_bytes())
+            );
+            if legacy != uuid {
+                let old: Option<(i64, String, String)> = idx
+                    .conn
+                    .query_row(
+                        "SELECT id, root, host FROM locations WHERE uuid = ?1",
+                        [&legacy],
+                        |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
+                    )
+                    .optional()
                     .map_err(db_err)?;
+                if old.is_some_and(|(_, root, old_host)| {
+                    root == rr.root && old_host == format!("{scheme}://{host}")
+                }) {
+                    idx.conn
+                        .execute("DELETE FROM locations WHERE uuid = ?1", [&legacy])
+                        .map_err(db_err)?;
+                }
             }
         }
     }

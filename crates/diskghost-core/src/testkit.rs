@@ -213,9 +213,12 @@ impl Estate {
         let reads = &self.reads;
         let on_read = move |p: &Path| reads.lock().unwrap().push(p.to_path_buf());
         let down = &self.hosts_down;
-        let remote_online = move |host: &str, _root: &str, _uuid: &str, _transport: &str| {
-            !down.lock().unwrap().contains(host)
-        };
+        let remote_online =
+            move |host: &str,
+                  _root: &str,
+                  _scan_roots: &[String],
+                  _uuid: &str,
+                  _transport: &str| { !down.lock().unwrap().contains(host) };
         let zfs = |args: &[String]| -> io::Result<String> {
             let mut z = self.zfs.lock().unwrap();
             z.calls.push(args.to_vec());
@@ -476,6 +479,10 @@ pub(crate) struct FakeHost {
     /// Longest-prefix st_dev overrides, for a btrfs subvolume boundary that
     /// changes device numbers without a mountinfo entry.
     pub(crate) dev_overrides: BTreeMap<String, u64>,
+    /// Longest-prefix statfs filesystem-id overrides of the same kind:
+    /// btrfs can give an unmounted subvolume its own f_fsid while mountinfo
+    /// still names only the enclosing mount.
+    pub(crate) fsid_overrides: BTreeMap<String, String>,
     /// Nested mountpoints: mountpoint → (fsid, fstype, exposed root). They let a test
     /// model the boundary `find -xdev` obeys without touching a real mount.
     pub(crate) nested_mounts: Mutex<BTreeMap<String, (String, String, String)>>,
@@ -523,6 +530,7 @@ impl FakeHost {
             mount: Some("/".into()),
             gnu_stat_mount: None,
             dev_overrides: BTreeMap::new(),
+            fsid_overrides: BTreeMap::new(),
             nested_mounts: Mutex::new(BTreeMap::new()),
             mountinfo: AtomicBool::new(true),
             mountinfo_root_bytes: Mutex::new(None),
@@ -571,6 +579,14 @@ impl FakeHost {
     /// (a btrfs subvolume). The longest matching prefix wins.
     pub(crate) fn with_dev_under_for_test(mut self, path: &str, dev: u64) -> FakeHost {
         self.dev_overrides.insert(path.to_string(), dev);
+        self
+    }
+
+    /// Model a btrfs subvolume whose statfs filesystem id changes below
+    /// `path` without becoming a mountinfo mountpoint.
+    pub(crate) fn with_fsid_under_for_test(mut self, path: &str, fsid: &str) -> FakeHost {
+        self.fsid_overrides
+            .insert(path.to_string(), fsid.to_string());
         self
     }
 
@@ -762,6 +778,14 @@ impl FakeHost {
                     mount.len(),
                 );
             }
+        }
+        if let Some((_, fsid)) = self
+            .fsid_overrides
+            .iter()
+            .rev()
+            .find(|(root, _)| crate::remote::is_under(path, root))
+        {
+            best.0 = Some(fsid.clone());
         }
         (best.0, best.1, best.2, best.3)
     }

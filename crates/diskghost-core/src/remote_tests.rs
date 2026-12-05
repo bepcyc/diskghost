@@ -380,6 +380,202 @@ fn a_fixed_btrfs_shell_scan_removes_the_superseded_fake_mount_location() {
 }
 
 #[test]
+fn an_incomplete_fixed_btrfs_scan_keeps_the_superseded_fake_mount_location() {
+    let scan = "/storage/remote";
+    let h = FakeHost::linux()
+        .with_mount(Some("/"))
+        .with_gnu_stat_mount_for_test(scan);
+    h.put(&format!("{scan}/f.bin"), b"f", T0);
+    let e = Estate::new("remote-btrfs-stale-location-incomplete");
+    let legacy_uuid = "ssh://dg-test/a1b2c3d4@mount:%2Fstorage%2Fremote";
+    e.idx
+        .conn
+        .execute(
+            "INSERT INTO locations (uuid, host, root, online, transport)              VALUES (?1, 'ssh://dg-test', ?2, 1, 'shell')",
+            rusqlite::params![legacy_uuid, scan],
+        )
+        .unwrap();
+    let legacy_loc: i64 = e
+        .idx
+        .conn
+        .query_row(
+            "SELECT id FROM locations WHERE uuid = ?1",
+            [legacy_uuid],
+            |r| r.get(0),
+        )
+        .unwrap();
+    e.idx
+        .conn
+        .execute(
+            "INSERT INTO files (location_id, path, size, mtime_ns, dev, ino, seen)              VALUES (?1, 'blocked/lost.bin', 1, 1, 0, 1, 1)",
+            [legacy_loc],
+        )
+        .unwrap();
+
+    h.find_code.store(1, std::sync::atomic::Ordering::SeqCst);
+    let s = e.add_remote("ssh://dg-test//storage/remote", &h).unwrap();
+    assert!(!s.complete);
+    assert_eq!(s.vanished, 0);
+    let rows: Vec<(String, i64)> = e
+        .idx
+        .conn
+        .prepare("SELECT uuid, (SELECT COUNT(*) FROM files f WHERE f.location_id = locations.id) FROM locations ORDER BY uuid")
+        .unwrap()
+        .query_map([], |r| Ok((r.get(0)?, r.get(1)?)))
+        .unwrap()
+        .map(|r| r.unwrap())
+        .collect();
+    assert_eq!(
+        rows,
+        [(UUID.to_string(), 1), (legacy_uuid.to_string(), 1)],
+        "an incomplete walk must not delete the only old-coordinate evidence"
+    );
+}
+
+#[test]
+fn btrfs_subvolume_availability_is_probed_at_a_scan_root_not_the_parent_mount() {
+    let scan = "/storage/remote";
+    let mut h = FakeHost::linux()
+        .with_mount(Some("/"))
+        .with_gnu_stat_mount_for_test(scan)
+        .with_fsid_under_for_test(scan, "b7f5ca11")
+        .with_dev_under_for_test(scan, 200);
+    h.put(&format!("{scan}/f.bin"), b"f", T0);
+    let e = Estate::new("remote-btrfs-availability-scan-root");
+    let s = e.add_remote("ssh://dg-test//storage/remote", &h).unwrap();
+    let uuid = "ssh://dg-test/b7f5ca11";
+    assert_eq!(s.uuid, uuid);
+    assert_eq!(scan_roots_of(&e, uuid), ["storage/remote"]);
+
+    // The old probe asked `/` and found the parent btrfs filesystem id.
+    assert!(!remote_location_online_scan_roots_agent(
+        &h,
+        "ssh://dg-test",
+        "/",
+        &[],
+        uuid,
+        None
+    ));
+    let roots = scan_roots_of(&e, uuid);
+    assert!(remote_location_online_scan_roots_agent(
+        &h,
+        "ssh://dg-test",
+        "/",
+        &roots,
+        uuid,
+        None
+    ));
+
+    // An agent-scanned row gets the same answer when the shell toolset has
+    // gone away: the agent is asked at the scan root, not at `/`.
+    h.tools = vec!["cat"];
+    h.printf = false;
+    h.stat = "none";
+    h.arch = Some("x86_64".into());
+    let bin = test_bin();
+    assert!(remote_location_online_scan_roots_agent(
+        &h,
+        "ssh://dg-test",
+        "/",
+        &roots,
+        uuid,
+        Some(&bin)
+    ));
+
+    // The indexed report itself uses those recorded scan roots. Seed a local
+    // copy, mark the row agent-scanned as a converged shell→agent scan does,
+    // and remove the shell toolset so only the agent can prove it.
+    write(&e.loc("lv").join("shared.bin"), b"f");
+    e.add("lv");
+    e.idx
+        .conn
+        .execute(
+            "UPDATE locations SET transport = 'agent' WHERE uuid = ?1",
+            [uuid],
+        )
+        .unwrap();
+    let remote_online =
+        |host: &str, root: &str, scan_roots: &[String], row_uuid: &str, transport: &str| {
+            remote_location_online_scan_roots_agent(
+                &h,
+                host,
+                root,
+                scan_roots,
+                row_uuid,
+                (transport == "agent").then_some(&bin),
+            )
+        };
+    let status = e
+        .with_probe(|base| {
+            e.idx.status_with(&crate::index::Probe {
+                remote_online: &remote_online,
+                ..*base
+            })
+        })
+        .unwrap();
+    let row = status
+        .iter()
+        .find(|row| row.uuid == uuid)
+        .expect("remote location in status");
+    assert!(row.online, "agent-only btrfs scan root must be online");
+    let report = e
+        .with_probe(|base| {
+            crate::index_report::report_with(
+                &e.idx,
+                &crate::index_report::IndexReportOptions {
+                    min_size: 1,
+                    ..Default::default()
+                },
+                &Progress::default(),
+                &crate::index::Probe {
+                    remote_online: &remote_online,
+                    ..*base
+                },
+            )
+        })
+        .unwrap();
+    let loc = report
+        .locations
+        .iter()
+        .find(|l| l.uuid == uuid)
+        .expect("remote location in report");
+    assert!(
+        loc.available,
+        "agent-only btrfs scan root must be available"
+    );
+    let copy = report
+        .groups
+        .iter()
+        .flat_map(|g| g.copies.iter())
+        .find(|c| c.location_uuid == uuid)
+        .expect("remote copy in duplicate group");
+    assert!(copy.available, "remote btrfs copy must be available");
+}
+
+#[test]
+fn an_agent_scan_root_with_a_backslash_is_not_offline_for_shell_quoting() {
+    let h = x86();
+    h.put(r"/storage/back\slash/f.bin", b"f", T0);
+    let roots = [r"storage/back\slash".to_string()];
+    assert!(!remote_location_online_scan_roots_agent(
+        &h,
+        "ssh://dg-test",
+        "/",
+        &roots,
+        UUID,
+        None
+    ));
+    assert!(remote_location_online_scan_roots_agent(
+        &h,
+        "ssh://dg-test",
+        "/",
+        &roots,
+        UUID,
+        Some(&test_bin())
+    ));
+}
+
+#[test]
 #[cfg(unix)]
 fn the_real_resolve_script_preserves_newline_and_carriage_return_roots() {
     let e = Estate::new("remote-resolve-control-chars");
@@ -536,6 +732,23 @@ impl RemoteExec for LocalExec {
             code: out.status.code().unwrap_or(-1),
         })
     }
+}
+
+#[test]
+#[cfg(target_os = "linux")]
+fn a_leading_double_slash_root_is_canonical_before_mountinfo_matching() {
+    let e = Estate::new("remote-leading-double-slash");
+    let root = e.loc("r");
+    write(&root.join("f.bin"), b"f");
+    let input = format!("/{}", root.display());
+    assert!(input.starts_with("//"));
+    let c = probe(&LocalExec).unwrap();
+    let r = resolve_root(&LocalExec, &c, &input).unwrap();
+    assert_eq!(r.root, root.to_string_lossy());
+    assert!(
+        r.mount.as_deref().is_some_and(|m| is_under(&r.root, m)),
+        "normalized root must match the real mountinfo mountpoint: {r:?}"
+    );
 }
 
 #[test]

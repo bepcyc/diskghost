@@ -226,9 +226,12 @@ pub fn index_dupes_using_agent(
     progress: &Progress,
     bin: Option<&crate::remote::AgentBinary>,
 ) -> io::Result<IndexDupesReport> {
-    let remote_online = |host: &str, root: &str, uuid: &str, transport: &str| {
-        crate::remote::ssh_online_agent_transport(host, root, uuid, transport, bin)
-    };
+    let remote_online =
+        |host: &str, root: &str, scan_roots: &[String], uuid: &str, transport: &str| {
+            crate::remote::ssh_online_agent_transport_scan_roots(
+                host, root, scan_roots, uuid, transport, bin,
+            )
+        };
     report_with(
         idx,
         opts,
@@ -529,9 +532,14 @@ fn load_locations(idx: &Index, probe: &Probe) -> io::Result<Vec<Loc>> {
         let root = PathBuf::from(root);
         // A remote root is a path on another machine: never stat'ed here.
         let remote = is_remote_host(&host);
+        let scan_roots = if remote {
+            crate::index::scan_roots(&idx.conn, id)?
+        } else {
+            Vec::new()
+        };
         let available = if remote {
             root.to_str()
-                .is_some_and(|r| (probe.remote_online)(&host, r, &uuid, &transport))
+                .is_some_and(|r| (probe.remote_online)(&host, r, &scan_roots, &uuid, &transport))
         } else {
             (probe.online)(&root, &uuid)
         };

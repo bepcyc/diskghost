@@ -862,6 +862,23 @@ pub fn resolve_root(x: &dyn RemoteExec, caps: &Capabilities, path: &str) -> io::
     resolve_root_flavor(x, path, flavor)
 }
 
+/// Collapse implementation-defined leading slashes in a shell canonical path.
+/// bash's `pwd -P` preserves exactly `//tmp` while dash, busybox and the
+/// agent's `canonicalize` all report `/tmp`. Linux gives leading repeats no
+/// distinct meaning; keeping the shell spelling would miss every single-slash
+/// mountinfo mountpoint and split shell/agent identity for one directory.
+fn canonical_root_text(root: &str) -> String {
+    if !root.starts_with("//") {
+        return root.to_string();
+    }
+    let rest = root.trim_start_matches('/');
+    if rest.is_empty() {
+        "/".to_string()
+    } else {
+        format!("/{rest}")
+    }
+}
+
 fn resolve_root_flavor(x: &dyn RemoteExec, path: &str, flavor: &str) -> io::Result<RemoteRoot> {
     if !shell_safe(path) {
         return Err(io::Error::new(
@@ -897,7 +914,7 @@ fn resolve_root_flavor(x: &dyn RemoteExec, path: &str, flavor: &str) -> io::Resu
         std::str::from_utf8(&out.stdout[start..ends[n]])
             .map_err(|_| io::Error::new(io::ErrorKind::InvalidData, "remote path is not UTF-8"))
     };
-    let root = field(0)?.to_string();
+    let root = canonical_root_text(field(0)?);
     if out.code != 0 || !root.starts_with('/') {
         return Err(io::Error::new(
             io::ErrorKind::NotFound,
@@ -1448,7 +1465,23 @@ pub fn remote_online(x: &dyn RemoteExec, root: &str) -> bool {
 /// filesystem namespace*. A bare `test -d` is not enough for a bind mount:
 /// after a rebind the same path exists but exposes another subtree.
 pub fn remote_location_online(x: &dyn RemoteExec, host: &str, root: &str, uuid: &str) -> bool {
-    remote_location_online_lazy(x, host, root, uuid, &AgentBinary::current)
+    remote_location_online_scan_roots(x, host, root, &[], uuid)
+}
+
+/// [`remote_location_online`] probing the recorded scan roots. The location
+/// root is only a mountpoint coordinate: on btrfs an unmounted subvolume has
+/// its own filesystem id below that mountpoint, so asking the mountpoint can
+/// prove the parent filesystem instead. Each scan root is a path known to be
+/// inside the indexed namespace; one matching root is enough to keep the
+/// location's indexed evidence available.
+pub fn remote_location_online_scan_roots(
+    x: &dyn RemoteExec,
+    host: &str,
+    root: &str,
+    scan_roots: &[String],
+    uuid: &str,
+) -> bool {
+    remote_location_online_scan_roots_lazy(x, host, root, scan_roots, uuid, &AgentBinary::current)
 }
 
 /// [`remote_location_online`] with an explicit agent binary (tests).
@@ -1464,50 +1497,95 @@ pub fn remote_location_online_agent(
     uuid: &str,
     bin: Option<&AgentBinary>,
 ) -> bool {
-    remote_location_online_lazy(x, host, root, uuid, &|| bin.cloned())
+    remote_location_online_scan_roots_agent(x, host, root, &[], uuid, bin)
 }
 
-fn remote_location_online_lazy(
+/// [`remote_location_online_scan_roots`] with an explicit agent binary.
+pub fn remote_location_online_scan_roots_agent(
     x: &dyn RemoteExec,
     host: &str,
     root: &str,
+    scan_roots: &[String],
+    uuid: &str,
+    bin: Option<&AgentBinary>,
+) -> bool {
+    remote_location_online_scan_roots_lazy(x, host, root, scan_roots, uuid, &|| bin.cloned())
+}
+
+/// Absolute remote paths worth probing for one location. With no recorded
+/// scan root (legacy rows), the location root is the only evidence there is.
+fn remote_probe_paths(root: &str, scan_roots: &[String]) -> Vec<String> {
+    let mut out = Vec::new();
+    if scan_roots.is_empty() {
+        out.push(root.to_string());
+        return out;
+    }
+    for rel in scan_roots {
+        let path = join_remote(root, rel);
+        if !out.contains(&path) {
+            out.push(path);
+        }
+    }
+    out
+}
+
+fn remote_location_online_scan_roots_lazy(
+    x: &dyn RemoteExec,
+    host: &str,
+    root: &str,
+    scan_roots: &[String],
     uuid: &str,
     bin: &dyn Fn() -> Option<AgentBinary>,
 ) -> bool {
-    if !remote_online(x, root) {
+    let candidates = remote_probe_paths(root, scan_roots);
+    let Ok((info, caps)) = probe_host(x) else {
         return false;
-    }
+    };
+    // The shell can pre-check only paths its quoting can represent. An agent
+    // scan root may contain a backslash; such a path is still probed through
+    // the agent's framed JSON below rather than being declared offline.
+    let shell_existing: Vec<String> = candidates
+        .iter()
+        .filter(|path| remote_online(x, path))
+        .cloned()
+        .collect();
     let prefix = format!("{host}/");
-    if !uuid.starts_with(&prefix) {
+    let expected = if uuid.starts_with(&prefix) {
+        let expected = &uuid[prefix.len()..];
+        if expected.is_empty() || expected.contains('/') {
+            return false;
+        }
+        Some(expected.to_string())
+    } else {
         // `host:<folder>` fallback locations have no filesystem identity to
-        // compare; reachability of the folder is all they ever meant.
-        return true;
-    }
-    let expected = &uuid[prefix.len()..];
-    if expected.is_empty() || expected.contains('/') {
-        return false;
-    }
+        // compare; reachability of one recorded folder is all they ever meant.
+        if !shell_existing.is_empty() {
+            return true;
+        }
+        None
+    };
     let identity = |rr: &RemoteRoot| {
         filesystem_namespace(rr).map(|(id, namespace)| match namespace {
             None => id.to_string(),
             Some(ns) => format!("{id}@{ns}"),
         })
     };
-    let Ok((info, caps)) = probe_host(x) else {
-        return false;
-    };
-    if let Ok(caps) = caps {
-        if let Ok(rr) = resolve_root(x, &caps, root) {
-            // A successful shell resolution is authoritative. If it names a
-            // different filesystem namespace, the location is not the same
-            // place anymore; trying another tier could only hide that fact.
-            return identity(&rr).is_some_and(|actual| actual == expected);
+    if let Some(expected) = expected.as_deref() {
+        if let Ok(caps) = caps {
+            for path in &shell_existing {
+                if let Ok(rr) = resolve_root(x, &caps, path) {
+                    if identity(&rr).is_some_and(|actual| actual == expected) {
+                        return true;
+                    }
+                }
+            }
         }
     }
-    // The shell tier could not even resolve identity (typically an
-    // agent-only host with no find/stat/checksum tools). adb is deliberately
-    // shell-only; ssh may prove availability with the same agent that made
-    // the rows.
+    // The shell tier could not prove the namespace at any recorded scan root
+    // (typically an agent-only host with no find/stat/checksum tools, a btrfs
+    // subvolume whose mountpoint is only a parent-filesystem path, or a path
+    // the shell tier cannot quote). adb is deliberately shell-only; ssh may
+    // prove availability with the same agent that made the rows.
     if host.starts_with("adb://") {
         return false;
     }
@@ -1522,10 +1600,15 @@ fn remote_location_online_lazy(
         exec: x,
         agent: agent_path.to_string(),
     };
-    let Ok(fs) = agent.stat_fs(root) else {
-        return false;
-    };
-    identity(&fs.root).is_some_and(|actual| actual == expected)
+    candidates.iter().any(|path| {
+        let Ok(fs) = agent.stat_fs(path) else {
+            return false;
+        };
+        match expected.as_deref() {
+            None => true,
+            Some(expected) => identity(&fs.root).is_some_and(|actual| actual == expected),
+        }
+    })
 }
 
 /// [`remote_location_online`] over the real transport, for a `host` column
@@ -1553,10 +1636,21 @@ pub fn ssh_online_agent(host: &str, root: &str, uuid: &str, bin: Option<&AgentBi
 /// must follow the transport that made the rows, never silently turn a
 /// shell location into an agent-uploading one.
 pub fn ssh_online_transport(host: &str, root: &str, uuid: &str, transport: &str) -> bool {
+    ssh_online_transport_scan_roots(host, root, &[], uuid, transport)
+}
+
+/// [`ssh_online_transport`] probing the row's recorded scan roots.
+pub fn ssh_online_transport_scan_roots(
+    host: &str,
+    root: &str,
+    scan_roots: &[String],
+    uuid: &str,
+    transport: &str,
+) -> bool {
     if transport == "agent" {
-        ssh_online(host, root, uuid)
+        ssh_online_scan_roots(host, root, scan_roots, uuid)
     } else {
-        ssh_online_shell(host, root, uuid)
+        ssh_online_shell_scan_roots(host, root, scan_roots, uuid)
     }
 }
 
@@ -1569,18 +1663,50 @@ pub fn ssh_online_agent_transport(
     transport: &str,
     bin: Option<&AgentBinary>,
 ) -> bool {
+    ssh_online_agent_transport_scan_roots(host, root, &[], uuid, transport, bin)
+}
+
+/// [`ssh_online_agent_transport`] probing the row's recorded scan roots.
+pub fn ssh_online_agent_transport_scan_roots(
+    host: &str,
+    root: &str,
+    scan_roots: &[String],
+    uuid: &str,
+    transport: &str,
+    bin: Option<&AgentBinary>,
+) -> bool {
     if transport == "agent" {
-        ssh_online_agent(host, root, uuid, bin)
+        ssh_online_agent_scan_roots(host, root, scan_roots, uuid, bin)
     } else {
-        ssh_online_shell(host, root, uuid)
+        ssh_online_shell_scan_roots(host, root, scan_roots, uuid)
     }
 }
 
-fn ssh_online_shell(host: &str, root: &str, uuid: &str) -> bool {
+fn ssh_online_scan_roots(host: &str, root: &str, scan_roots: &[String], uuid: &str) -> bool {
     let Some(x) = real_exec_for_host(host) else {
         return false;
     };
-    remote_location_online_agent(&x, host, root, uuid, None)
+    remote_location_online_scan_roots(&x, host, root, scan_roots, uuid)
+}
+
+fn ssh_online_agent_scan_roots(
+    host: &str,
+    root: &str,
+    scan_roots: &[String],
+    uuid: &str,
+    bin: Option<&AgentBinary>,
+) -> bool {
+    let Some(x) = real_exec_for_host(host) else {
+        return false;
+    };
+    remote_location_online_scan_roots_agent(&x, host, root, scan_roots, uuid, bin)
+}
+
+fn ssh_online_shell_scan_roots(host: &str, root: &str, scan_roots: &[String], uuid: &str) -> bool {
+    let Some(x) = real_exec_for_host(host) else {
+        return false;
+    };
+    remote_location_online_scan_roots_agent(&x, host, root, scan_roots, uuid, None)
 }
 
 fn real_exec_for_host(host: &str) -> Option<RealExec> {
