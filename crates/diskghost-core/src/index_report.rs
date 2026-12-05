@@ -949,6 +949,22 @@ pub(crate) fn filesystem_of(uuid: &str) -> &str {
     }
 }
 
+/// The usable remote filesystem identity in a location UUID, or `None` for
+/// the fallback `host:<folder>` form. That fallback is only the absence of
+/// filesystem evidence: it cannot prove that two scan roots are different
+/// filesystems.
+pub(crate) fn remote_filesystem_evidence(uuid: &str) -> Option<&str> {
+    if !(uuid.starts_with("ssh://") || uuid.starts_with("adb://")) {
+        return None;
+    }
+    let scheme_end = uuid.find("://").map(|i| i + 3)?;
+    let slash = uuid[scheme_end..].find('/').map(|i| scheme_end + i)?;
+    if slash == scheme_end || uuid.as_bytes()[slash - 1] == b':' || slash + 1 == uuid.len() {
+        return None;
+    }
+    Some(filesystem_of(uuid))
+}
+
 fn evidence_conflict(ph: &Phys) -> bool {
     ph.sample_conflict || ph.full_conflict || ph.alt_conflict || !ph.extra_conflicts.is_empty()
 }

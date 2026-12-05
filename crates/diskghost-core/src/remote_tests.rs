@@ -2347,7 +2347,7 @@ fn a_remote_row_never_takes_a_hash_from_a_local_file_at_the_same_path() {
 
 #[test]
 fn a_remote_location_is_its_own_device_per_filesystem() {
-    use crate::index_report::filesystem_of;
+    use crate::index_report::{filesystem_of, remote_filesystem_evidence};
     assert_eq!(filesystem_of("ssh://dg-test/a1b2"), "ssh://dg-test/a1b2");
     assert_eq!(filesystem_of("ssh://dg-test/dev66"), "ssh://dg-test/dev66");
     assert_eq!(
@@ -2375,6 +2375,23 @@ fn a_remote_location_is_its_own_device_per_filesystem() {
     assert_eq!(
         filesystem_of("ssh://dg-test:/storage/a@root:b"),
         "ssh://dg-test:/storage/a@root:b"
+    );
+    assert_eq!(
+        remote_filesystem_evidence("ssh://dg-test/a1b2"),
+        Some("ssh://dg-test/a1b2")
+    );
+    assert_eq!(
+        remote_filesystem_evidence("ssh://dg-test/a1b2@root:%2Falpha"),
+        Some("ssh://dg-test/a1b2")
+    );
+    assert_eq!(
+        remote_filesystem_evidence("adb://192.0.2.1:5555/a1b2@mount:%2Falpha"),
+        Some("adb://192.0.2.1:5555/a1b2")
+    );
+    assert_eq!(remote_filesystem_evidence("ssh://dg-test:/storage"), None);
+    assert_eq!(
+        remote_filesystem_evidence("adb://192.0.2.1:5555:/storage/x"),
+        None
     );
 }
 
@@ -3603,6 +3620,8 @@ impl RemoteExec for LocalAgent {
 struct UuidControlledAgent {
     inner: LocalAgent,
     missing_uuid: std::sync::atomic::AtomicBool,
+    missing_fsid: std::sync::atomic::AtomicBool,
+    filesystem_wide: std::sync::atomic::AtomicBool,
     dev: std::sync::atomic::AtomicI64,
 }
 
@@ -3615,24 +3634,32 @@ impl UuidControlledAgent {
         Self {
             inner: LocalAgent::new(),
             missing_uuid: std::sync::atomic::AtomicBool::new(false),
+            missing_fsid: std::sync::atomic::AtomicBool::new(false),
+            filesystem_wide: std::sync::atomic::AtomicBool::new(false),
             dev: std::sync::atomic::AtomicI64::new(42),
         }
     }
 
     fn rewrite(&self, out: &mut ExecOut) {
         let missing = self.missing_uuid.load(AtomicOrdering::SeqCst);
+        let missing_fsid = self.missing_fsid.load(AtomicOrdering::SeqCst);
+        let filesystem_wide = self.filesystem_wide.load(AtomicOrdering::SeqCst);
         let dev = self.dev.load(AtomicOrdering::SeqCst);
         let text = String::from_utf8(std::mem::take(&mut out.stdout)).expect("agent JSON UTF-8");
         let mut rewritten = Vec::new();
         for line in text.lines().filter(|l| !l.is_empty()) {
             let mut v: serde_json::Value = serde_json::from_str(line).expect("agent JSON frame");
             if let Some(fs) = v.get_mut("fs") {
-                fs["inode_space"] = serde_json::json!(Self::TREE);
+                fs["inode_space"] =
+                    serde_json::json!(if filesystem_wide { -1 } else { Self::TREE });
+                if missing_fsid {
+                    fs["id"] = serde_json::Value::Null;
+                }
             }
             if let Some(f) = v.get_mut("f") {
                 f["d"] = serde_json::json!(dev);
-                f["sv"] = serde_json::json!(Self::TREE);
-                f["su"] = if missing {
+                f["sv"] = serde_json::json!(if filesystem_wide { -1 } else { Self::TREE });
+                f["su"] = if missing || filesystem_wide {
                     serde_json::Value::Null
                 } else {
                     serde_json::json!(Self::UUID)
@@ -4103,6 +4130,313 @@ fn positive_tree_without_uuid_invalidates_same_tree_aliases_across_dev_generatio
             .iter()
             .any(|c| c.path.as_path() == std::path::Path::new(local_copy))),
         "stale alias evidence became a confirmed duplicate with the local copy: {report:#?}"
+    );
+}
+
+#[cfg(unix)]
+type FallbackAliasRow = (
+    i64,
+    Option<Vec<u8>>,
+    bool,
+    i64,
+    i64,
+    i64,
+    i64,
+    Option<String>,
+);
+
+#[test]
+#[cfg(unix)]
+fn positive_tree_without_uuid_invalidates_aliases_across_fallback_locations() {
+    if !local_target_ok() {
+        return;
+    }
+    let e = Estate::new("agent-positive-tree-missing-uuid-fallback-locations");
+    let root = e.loc("r");
+    let a = root.join("a/x.bin");
+    let b = root.join("b/y.bin");
+    write(&a, b"aaaa");
+    std::fs::create_dir_all(b.parent().unwrap()).unwrap();
+    std::fs::hard_link(&a, &b).unwrap();
+    write(&e.loc("lv").join("copy.bin"), b"aaaa");
+    e.add("lv");
+
+    let x = UuidControlledAgent::new();
+    x.missing_fsid.store(true, AtomicOrdering::SeqCst);
+    let a_url = format!("ssh://local/{}", root.join("a").display());
+    let b_url = format!("ssh://local/{}", root.join("b").display());
+    let first = e
+        .add_remote_via(&a_url, &x, AgentMode::Auto, Some(&test_bin()))
+        .unwrap();
+    assert_eq!(first.transport.as_deref(), Some("agent"));
+    assert_eq!((first.new, first.hashed), (1, Some(1)), "{first:?}");
+    assert!(
+        first.uuid.starts_with("ssh://local:"),
+        "missing filesystem id must use the fallback location form: {first:?}"
+    );
+
+    x.dev.store(43, AtomicOrdering::SeqCst);
+    let second = e
+        .add_remote_via(&b_url, &x, AgentMode::Auto, Some(&test_bin()))
+        .unwrap();
+    assert_eq!(second.transport.as_deref(), Some("agent"));
+    assert_eq!((second.new, second.hashed), (1, Some(1)), "{second:?}");
+    assert_ne!(
+        first.uuid, second.uuid,
+        "the fixture must keep the two no-fsid scan roots in separate locations"
+    );
+
+    let before: (i64, i64, i64, i64) = e
+        .idx
+        .conn
+        .query_row(
+            "SELECT location_id, mtime_ns, dev, ino FROM files WHERE path = 'y.bin'",
+            [],
+            |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?)),
+        )
+        .unwrap();
+    assert_eq!(before.2, 43, "test setup lost the second device generation");
+
+    std::fs::write(&a, b"bbbb").unwrap();
+    x.dev.store(44, AtomicOrdering::SeqCst);
+    x.missing_uuid.store(true, AtomicOrdering::SeqCst);
+    let third = e
+        .add_remote_via(&a_url, &x, AgentMode::Auto, Some(&test_bin()))
+        .unwrap();
+    assert_eq!(third.transport.as_deref(), Some("agent"));
+    assert_eq!(
+        (third.changed, third.unchanged, third.hashed),
+        (1, 0, Some(1)),
+        "only the scanned fallback location is answerable for immediate rehashing: {third:?}"
+    );
+
+    let scanned: (i64, Option<Vec<u8>>, bool, i64, i64, Option<String>) = e
+        .idx
+        .conn
+        .query_row(
+            "SELECT location_id, full, evidence_invalidated, dev, subvol, subvol_uuid \
+             FROM files WHERE path = 'x.bin'",
+            [],
+            |r| {
+                Ok((
+                    r.get(0)?,
+                    r.get(1)?,
+                    r.get(2)?,
+                    r.get(3)?,
+                    r.get(4)?,
+                    r.get(5)?,
+                ))
+            },
+        )
+        .unwrap();
+    assert_eq!(
+        scanned.1,
+        Some(blake3::hash(b"bbbb").as_bytes().to_vec()),
+        "the scanned UUID-less fallback row must rehash its own changed bytes: {scanned:?}"
+    );
+    assert_eq!(
+        (scanned.2, scanned.3, scanned.4, scanned.5.as_deref()),
+        (false, 44, UuidControlledAgent::TREE, None),
+        "the scanned UUID-less fallback row kept wrong namespace evidence: {scanned:?}"
+    );
+
+    let alias: FallbackAliasRow = e
+        .idx
+        .conn
+        .query_row(
+            "SELECT location_id, full, evidence_invalidated, mtime_ns, dev, ino, subvol, subvol_uuid \
+             FROM files WHERE path = 'y.bin'",
+            [],
+            |r| {
+                Ok((
+                    r.get(0)?,
+                    r.get(1)?,
+                    r.get(2)?,
+                    r.get(3)?,
+                    r.get(4)?,
+                    r.get(5)?,
+                    r.get(6)?,
+                    r.get(7)?,
+                ))
+            },
+        )
+        .unwrap();
+    assert_ne!(
+        scanned.0, alias.0,
+        "the fixture collapsed the fallback locations, so it cannot test cross-location propagation"
+    );
+    assert_eq!(
+        alias,
+        (
+            before.0,
+            None,
+            true,
+            before.1,
+            43,
+            before.3,
+            UuidControlledAgent::TREE,
+            Some(UuidControlledAgent::UUID.to_string())
+        ),
+        "fallback location identity is not proof of independence; the possible alias must be \
+         invalidated without coordinate rewriting: {alias:?}"
+    );
+
+    let report = e.report(&crate::index_report::IndexReportOptions {
+        min_size: 1,
+        ..Default::default()
+    });
+    let local_copy = e.loc("lv").join("copy.bin");
+    let local_copy = local_copy.to_str().unwrap();
+    assert!(
+        !report.groups.iter().any(|g| g
+            .copies
+            .iter()
+            .any(|c| c.path.as_path() == std::path::Path::new(local_copy))),
+        "stale fallback-location alias evidence became a confirmed duplicate with the local copy: {report:#?}"
+    );
+}
+
+#[test]
+#[cfg(unix)]
+fn filesystem_wide_scan_invalidates_aliases_across_fallback_locations() {
+    if !local_target_ok() {
+        return;
+    }
+    let e = Estate::new("agent-filesystem-wide-fallback-locations");
+    let root = e.loc("r");
+    let a = root.join("a/x.bin");
+    let b = root.join("b/y.bin");
+    write(&a, b"aaaa");
+    std::fs::create_dir_all(b.parent().unwrap()).unwrap();
+    std::fs::hard_link(&a, &b).unwrap();
+    write(&e.loc("lv").join("copy.bin"), b"aaaa");
+    e.add("lv");
+
+    let x = UuidControlledAgent::new();
+    x.missing_fsid.store(true, AtomicOrdering::SeqCst);
+    x.filesystem_wide.store(true, AtomicOrdering::SeqCst);
+    let a_url = format!("ssh://local/{}", root.join("a").display());
+    let b_url = format!("ssh://local/{}", root.join("b").display());
+    let first = e
+        .add_remote_via(&a_url, &x, AgentMode::Auto, Some(&test_bin()))
+        .unwrap();
+    assert_eq!(first.transport.as_deref(), Some("agent"));
+    assert_eq!((first.new, first.hashed), (1, Some(1)), "{first:?}");
+    assert!(
+        first.uuid.starts_with("ssh://local:"),
+        "missing filesystem id must use the fallback location form: {first:?}"
+    );
+
+    x.dev.store(43, AtomicOrdering::SeqCst);
+    let second = e
+        .add_remote_via(&b_url, &x, AgentMode::Auto, Some(&test_bin()))
+        .unwrap();
+    assert_eq!(second.transport.as_deref(), Some("agent"));
+    assert_eq!((second.new, second.hashed), (1, Some(1)), "{second:?}");
+    assert_ne!(first.uuid, second.uuid);
+
+    let before: (i64, i64, i64, i64) = e
+        .idx
+        .conn
+        .query_row(
+            "SELECT location_id, mtime_ns, dev, ino FROM files WHERE path = 'y.bin'",
+            [],
+            |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?)),
+        )
+        .unwrap();
+    assert_eq!(before.2, 43, "test setup lost the second device generation");
+
+    std::fs::write(&a, b"bbbb").unwrap();
+    x.dev.store(44, AtomicOrdering::SeqCst);
+    let third = e
+        .add_remote_via(&a_url, &x, AgentMode::Auto, Some(&test_bin()))
+        .unwrap();
+    assert_eq!(third.transport.as_deref(), Some("agent"));
+    assert_eq!(
+        (third.changed, third.unchanged, third.hashed),
+        (1, 0, Some(1)),
+        "only the scanned fallback location is answerable for immediate rehashing: {third:?}"
+    );
+
+    let scanned: (i64, Option<Vec<u8>>, bool, i64, i64, Option<String>) = e
+        .idx
+        .conn
+        .query_row(
+            "SELECT location_id, full, evidence_invalidated, dev, subvol, subvol_uuid \
+             FROM files WHERE path = 'x.bin'",
+            [],
+            |r| {
+                Ok((
+                    r.get(0)?,
+                    r.get(1)?,
+                    r.get(2)?,
+                    r.get(3)?,
+                    r.get(4)?,
+                    r.get(5)?,
+                ))
+            },
+        )
+        .unwrap();
+    assert_eq!(
+        scanned.1,
+        Some(blake3::hash(b"bbbb").as_bytes().to_vec()),
+        "the scanned filesystem-wide fallback row must rehash its own changed bytes: {scanned:?}"
+    );
+    assert_eq!(
+        (scanned.2, scanned.3, scanned.4, scanned.5.as_deref()),
+        (false, 44, -1, None),
+        "the scanned filesystem-wide fallback row kept wrong namespace evidence: {scanned:?}"
+    );
+
+    let alias: FallbackAliasRow = e
+        .idx
+        .conn
+        .query_row(
+            "SELECT location_id, full, evidence_invalidated, mtime_ns, dev, ino, subvol, subvol_uuid \
+             FROM files WHERE path = 'y.bin'",
+            [],
+            |r| {
+                Ok((
+                    r.get(0)?,
+                    r.get(1)?,
+                    r.get(2)?,
+                    r.get(3)?,
+                    r.get(4)?,
+                    r.get(5)?,
+                    r.get(6)?,
+                    r.get(7)?,
+                ))
+            },
+        )
+        .unwrap();
+    assert_ne!(scanned.0, alias.0);
+    assert_eq!(
+        alias,
+        (
+            before.0,
+            None,
+            true,
+            before.1,
+            43,
+            before.3,
+            -1,
+            None
+        ),
+        "fallback location identity is not proof of independence for a filesystem-wide inode either: {alias:?}"
+    );
+
+    let report = e.report(&crate::index_report::IndexReportOptions {
+        min_size: 1,
+        ..Default::default()
+    });
+    let local_copy = e.loc("lv").join("copy.bin");
+    let local_copy = local_copy.to_str().unwrap();
+    assert!(
+        !report.groups.iter().any(|g| g
+            .copies
+            .iter()
+            .any(|c| c.path.as_path() == std::path::Path::new(local_copy))),
+        "stale fallback-location filesystem-wide alias evidence became a confirmed duplicate: {report:#?}"
     );
 }
 

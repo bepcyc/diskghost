@@ -2093,21 +2093,50 @@ fn scan_opened_remote(
         apply_remote_coordinate_repair(&tx, loc, plan)?;
     }
     let filesystem_uuid = crate::index_report::filesystem_of(&uuid).to_owned();
-    let link_locations: Vec<i64> = {
+    let scan_host = format!("{scheme}://{host}");
+    let scan_filesystem = crate::index_report::remote_filesystem_evidence(&uuid);
+    let (link_locations, invalidation_locations): (Vec<i64>, Vec<i64>) = {
         let mut st = tx
             .prepare(
-                "SELECT id, uuid FROM locations                  WHERE host LIKE 'ssh://%' OR host LIKE 'adb://%'",
+                "SELECT id, uuid, host FROM locations                  WHERE host LIKE 'ssh://%' OR host LIKE 'adb://%'",
             )
             .map_err(db_err)?;
         let rows = st
-            .query_map([], |r| Ok((r.get::<_, i64>(0)?, r.get::<_, String>(1)?)))
+            .query_map([], |r| {
+                Ok((
+                    r.get::<_, i64>(0)?,
+                    r.get::<_, String>(1)?,
+                    r.get::<_, String>(2)?,
+                ))
+            })
             .map_err(db_err)?
             .collect::<Result<Vec<_>, _>>()
             .map_err(db_err)?;
-        rows.into_iter()
-            .filter(|(_, u)| crate::index_report::filesystem_of(u) == filesystem_uuid)
-            .map(|(id, _)| id)
-            .collect()
+        let linked = rows
+            .iter()
+            .filter(|(_, u, _)| crate::index_report::filesystem_of(u) == filesystem_uuid)
+            .map(|(id, _, _)| *id)
+            .collect();
+        // A fallback `host:<folder>` UUID is not evidence that its filesystem
+        // differs from another root on the same host. Rewriting still requires
+        // the stricter filesystem equality above, but conservative withdrawal
+        // must reach every same-host location whose filesystem is not proven
+        // different by two usable, different filesystem ids.
+        let invalidation = rows
+            .iter()
+            .filter(|(_, u, location_host)| {
+                location_host == &scan_host
+                    && match (
+                        scan_filesystem,
+                        crate::index_report::remote_filesystem_evidence(u),
+                    ) {
+                        (Some(scan_fs), Some(other_fs)) => scan_fs == other_fs,
+                        _ => true,
+                    }
+            })
+            .map(|(id, _, _)| *id)
+            .collect();
+        (linked, invalidation)
     };
     // The folder given, relative to the mountpoint (as for a local volume).
     tx.execute(
@@ -2346,35 +2375,37 @@ fn scan_opened_remote(
                             inode_uuid
                         ])
                         .map_err(db_err)?;
-                } else {
-                    if inode_space > 0 && inode_uuid.is_some() {
-                        // Positive tree equality plus its UUID is hardlink
-                        // evidence; those aliases follow the scanned inode's
-                        // coordinates.
-                        reset_links
-                            .execute(params![
-                                link_loc,
-                                size,
-                                mtime,
-                                dev,
-                                ino,
-                                key_dev,
-                                key_ino,
-                                inode_space,
-                                inode_uuid
-                            ])
-                            .map_err(db_err)?;
-                    }
-                    // Ambiguity is not hardlink proof. Withdraw the digest,
-                    // but leave the row's own coordinates and namespace
-                    // evidence untouched rather than rewriting an independent
-                    // file into the scanned inode. The same-inode/same-tree
-                    // match is only a reason to rehash, never proof for
-                    // coordinate rewriting.
-                    invalidate_links
-                        .execute(params![link_loc, key_ino, inode_space])
+                } else if inode_space > 0 && inode_uuid.is_some() {
+                    // Positive tree equality plus its UUID is hardlink
+                    // evidence; those aliases follow the scanned inode's
+                    // coordinates.
+                    reset_links
+                        .execute(params![
+                            link_loc,
+                            size,
+                            mtime,
+                            dev,
+                            ino,
+                            key_dev,
+                            key_ino,
+                            inode_space,
+                            inode_uuid
+                        ])
                         .map_err(db_err)?;
                 }
+            }
+            // Ambiguity is not hardlink proof. Withdraw the digest,
+            // but leave the row's own coordinates and namespace
+            // evidence untouched rather than rewriting an independent
+            // file into the scanned inode. The same-inode/same-tree
+            // match is only a reason to rehash, never proof for
+            // coordinate rewriting. Unlike rewriting, this withdrawal
+            // also reaches same-host fallback locations whose lack of a
+            // filesystem id cannot prove that they are independent.
+            for invalidation_loc in &invalidation_locations {
+                invalidate_links
+                    .execute(params![invalidation_loc, key_ino, inode_space])
+                    .map_err(db_err)?;
             }
         }
     }
