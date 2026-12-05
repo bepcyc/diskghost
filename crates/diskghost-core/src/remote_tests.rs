@@ -232,6 +232,23 @@ fn an_unreachable_host_is_an_error_not_a_panic() {
 // ---- enumeration -----------------------------------------------------
 
 #[test]
+fn agent_subvol_uuids_are_normalized_or_unknown() {
+    assert_eq!(
+        agent_subvol_uuid(&serde_json::json!("ABCDEF0123456789ABCDEF0123456789")),
+        Some("abcdef0123456789abcdef0123456789".to_string())
+    );
+    for bad in [
+        serde_json::json!("abcdef0123456789abcdef012345678"), // too short
+        serde_json::json!("abcdef0123456789abcdef01234567890"), // too long
+        serde_json::json!("gbcdef0123456789abcdef0123456789"), // not hex
+        serde_json::json!(4),
+        serde_json::Value::Null,
+    ] {
+        assert_eq!(agent_subvol_uuid(&bad), None, "{bad}");
+    }
+}
+
+#[test]
 fn gnu_find_printf_output_is_parsed_exactly() {
     let mut out = Vec::new();
     for rec in [
@@ -3579,6 +3596,66 @@ impl RemoteExec for LocalAgent {
     }
 }
 
+/// A local agent whose protocol evidence is deliberately controlled: the
+/// transport and file data are real, while the btrfs namespace fields model
+/// an agent that first reports a valid tree UUID and then omits it.
+#[cfg(unix)]
+struct UuidControlledAgent {
+    inner: LocalAgent,
+    missing_uuid: std::sync::atomic::AtomicBool,
+}
+
+#[cfg(unix)]
+impl UuidControlledAgent {
+    const TREE: i64 = 101;
+    const UUID: &'static str = "01010101010101010101010101010101";
+
+    fn new() -> Self {
+        Self {
+            inner: LocalAgent::new(),
+            missing_uuid: std::sync::atomic::AtomicBool::new(false),
+        }
+    }
+
+    fn rewrite(&self, out: &mut ExecOut) {
+        let missing = self.missing_uuid.load(AtomicOrdering::SeqCst);
+        let text = String::from_utf8(std::mem::take(&mut out.stdout)).expect("agent JSON UTF-8");
+        let mut rewritten = Vec::new();
+        for line in text.lines().filter(|l| !l.is_empty()) {
+            let mut v: serde_json::Value = serde_json::from_str(line).expect("agent JSON frame");
+            if let Some(fs) = v.get_mut("fs") {
+                fs["inode_space"] = serde_json::json!(Self::TREE);
+            }
+            if let Some(f) = v.get_mut("f") {
+                f["sv"] = serde_json::json!(Self::TREE);
+                f["su"] = if missing {
+                    serde_json::Value::Null
+                } else {
+                    serde_json::json!(Self::UUID)
+                };
+            }
+            serde_json::to_writer(&mut rewritten, &v).unwrap();
+            rewritten.push(b'\n');
+        }
+        out.stdout = rewritten;
+    }
+}
+
+#[cfg(unix)]
+impl RemoteExec for UuidControlledAgent {
+    fn exec(&self, argv: &[&str]) -> io::Result<ExecOut> {
+        self.inner.exec(argv)
+    }
+
+    fn exec_stdin(&self, argv: &[&str], input: &[u8]) -> io::Result<ExecOut> {
+        let mut out = self.inner.exec_stdin(argv, input)?;
+        if matches!(argv, [p, "agent"] if p.starts_with(&format!("{LOCAL_AGENT_DIR}/"))) {
+            self.rewrite(&mut out);
+        }
+        Ok(out)
+    }
+}
+
 #[cfg(unix)]
 fn local_target_ok() -> bool {
     let (info, _) = probe_host(&LocalExec).unwrap();
@@ -3781,6 +3858,121 @@ fn the_agent_tier_and_the_shell_tier_index_the_same_rows() {
     )
     .unwrap();
     assert_eq!((again.unchanged, again.hashed), (5, Some(0)));
+}
+
+#[test]
+#[cfg(unix)]
+fn positive_tree_without_uuid_invalidates_possible_hardlink_aliases() {
+    if !local_target_ok() {
+        return;
+    }
+    let e = Estate::new("agent-positive-tree-missing-uuid-propagation");
+    let root = e.loc("r");
+    let inside = root.join("inside/x.bin");
+    let outside = root.join("outside.bin");
+    write(&inside, b"aaaa");
+    std::fs::hard_link(&inside, &outside).unwrap();
+    write(&e.loc("lv").join("copy.bin"), b"aaaa");
+    e.add("lv");
+
+    let x = UuidControlledAgent::new();
+    let root_url = format!("ssh://local/{}", root.display());
+    let first = e
+        .add_remote_via(&root_url, &x, AgentMode::Auto, Some(&test_bin()))
+        .unwrap();
+    assert_eq!(first.transport.as_deref(), Some("agent"));
+    assert_eq!((first.new, first.hashed), (2, Some(2)), "{first:?}");
+
+    let before: (i64, i64, i64) = e
+        .idx
+        .conn
+        .query_row(
+            "SELECT mtime_ns, dev, ino FROM files WHERE path LIKE '%/outside.bin'",
+            [],
+            |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
+        )
+        .unwrap();
+
+    std::fs::write(&inside, b"bbbb").unwrap();
+    x.missing_uuid.store(true, AtomicOrdering::SeqCst);
+    let inside_url = format!("ssh://local/{}", root.join("inside").display());
+    let second = e
+        .add_remote_via(&inside_url, &x, AgentMode::Auto, Some(&test_bin()))
+        .unwrap();
+    assert_eq!(second.transport.as_deref(), Some("agent"));
+    assert_eq!(
+        (second.changed, second.unchanged, second.hashed),
+        (1, 0, Some(2)),
+        "{second:?}"
+    );
+
+    let scanned: (Option<Vec<u8>>, bool, i64, Option<String>) = e
+        .idx
+        .conn
+        .query_row(
+            "SELECT full, evidence_invalidated, subvol, subvol_uuid FROM files WHERE path LIKE '%/inside/x.bin'",
+            [],
+            |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?)),
+        )
+        .unwrap();
+    assert_eq!(
+        scanned,
+        (
+            Some(blake3::hash(b"bbbb").as_bytes().to_vec()),
+            false,
+            UuidControlledAgent::TREE,
+            None
+        ),
+        "the scanned UUID-less row must rehash its own changed bytes: {scanned:?}"
+    );
+
+    let alias: (Option<Vec<u8>>, bool, i64, i64, i64, i64, Option<String>) = e
+        .idx
+        .conn
+        .query_row(
+            "SELECT full, evidence_invalidated, mtime_ns, dev, ino, subvol, subvol_uuid \
+             FROM files WHERE path LIKE '%/outside.bin'",
+            [],
+            |r| {
+                Ok((
+                    r.get(0)?,
+                    r.get(1)?,
+                    r.get(2)?,
+                    r.get(3)?,
+                    r.get(4)?,
+                    r.get(5)?,
+                    r.get(6)?,
+                ))
+            },
+        )
+        .unwrap();
+    assert_eq!(
+        alias,
+        (
+            Some(blake3::hash(b"bbbb").as_bytes().to_vec()),
+            false,
+            before.0,
+            before.1,
+            before.2,
+            UuidControlledAgent::TREE,
+            Some(UuidControlledAgent::UUID.to_string())
+        ),
+        "UUID-less positive evidence must withdraw or rehash but never rewrite a possible alias: {alias:?}"
+    );
+
+    let report = e.report(&crate::index_report::IndexReportOptions {
+        min_size: 1,
+        ..Default::default()
+    });
+    let local_copy = e.loc("lv").join("copy.bin");
+    let local_copy = local_copy.to_str().unwrap();
+    assert!(
+        !report.groups.iter().any(|g| g
+            .copies
+            .iter()
+            .any(|c| c.path.as_path() == std::path::Path::new(local_copy))),
+        "stale alias evidence became a confirmed duplicate with the local copy: {report:#?}"
+    );
 }
 
 #[cfg(unix)]

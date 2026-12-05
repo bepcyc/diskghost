@@ -2380,6 +2380,14 @@ pub struct AgentExec<'a> {
     pub agent: String,
 }
 
+/// Normalize an agent-reported btrfs subvolume UUID. Anything malformed is
+/// unknown evidence, never a namespace string invented by the transport.
+pub(crate) fn agent_subvol_uuid(v: &serde_json::Value) -> Option<String> {
+    let uuid = v.as_str()?;
+    (uuid.len() == 32 && uuid.bytes().all(|b| b.is_ascii_hexdigit()))
+        .then(|| uuid.to_ascii_lowercase())
+}
+
 impl AgentExec<'_> {
     /// Send `reqs` in one session; every frame of the answer.
     fn request(&self, reqs: &[serde_json::Value]) -> io::Result<Vec<serde_json::Value>> {
@@ -2636,7 +2644,7 @@ impl AgentExec<'_> {
                     dev: f["d"].as_u64().unwrap_or(0),
                     ino,
                     subvol: f["sv"].as_i64().unwrap_or(0),
-                    subvol_uuid: f["su"].as_str().map(str::to_string),
+                    subvol_uuid: agent_subvol_uuid(&f["su"]),
                 });
             } else if let Some(skip) = fr.get("skip") {
                 l.skipped += 1;

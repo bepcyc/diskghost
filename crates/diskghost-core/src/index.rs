@@ -2328,6 +2328,15 @@ fn scan_opened_remote(
         // only inside the same tree; -1 is filesystem-wide.
         for (size, mtime, dev, ino, key_dev, key_ino, inode_space, inode_uuid) in invalidated_links
         {
+            // A positive tree id without its UUID is not exact namespace
+            // evidence. It must fail closed like an unknown namespace for
+            // invalidation: a possible hardlink alias loses its old digest,
+            // but is never rewritten into the scanned inode's coordinates.
+            let invalidation_space = if inode_space > 0 && inode_uuid.is_none() {
+                0
+            } else {
+                inode_space
+            };
             for link_loc in &link_locations {
                 if inode_space == -1 {
                     reset_links
@@ -2344,9 +2353,10 @@ fn scan_opened_remote(
                         ])
                         .map_err(db_err)?;
                 } else {
-                    if inode_space > 0 {
-                        // Positive tree equality is hardlink evidence; those
-                        // aliases follow the scanned inode's coordinates.
+                    if inode_space > 0 && inode_uuid.is_some() {
+                        // Positive tree equality plus its UUID is hardlink
+                        // evidence; those aliases follow the scanned inode's
+                        // coordinates.
                         reset_links
                             .execute(params![
                                 link_loc,
@@ -2369,7 +2379,7 @@ fn scan_opened_remote(
                     // still unknown; for an unknown scanned row it reaches
                     // every colliding row.
                     invalidate_links
-                        .execute(params![link_loc, key_dev, key_ino, inode_space])
+                        .execute(params![link_loc, key_dev, key_ino, invalidation_space])
                         .map_err(db_err)?;
                 }
             }
