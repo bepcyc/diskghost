@@ -2152,6 +2152,23 @@ fn scan_opened_remote(
         )
         .map_err(db_err)?;
     {
+        // Newly scanned rows are collected in a temporary indexed table so a
+        // first scan of a large overlapping root costs one pass over each
+        // invalidation location, not one location scan per inserted file.
+        tx.execute(
+            "CREATE TEMP TABLE IF NOT EXISTS remote_inserted_links (\
+             size INTEGER NOT NULL, mtime_ns INTEGER NOT NULL, ino INTEGER NOT NULL, subvol INTEGER NOT NULL)",
+            [],
+        )
+        .map_err(db_err)?;
+        tx.execute("DELETE FROM temp.remote_inserted_links", [])
+            .map_err(db_err)?;
+        tx.execute(
+            "CREATE INDEX IF NOT EXISTS temp.remote_inserted_links_ino \
+             ON remote_inserted_links(ino)",
+            [],
+        )
+        .map_err(db_err)?;
         let mut get = tx
             .prepare_cached(
                 "SELECT size, mtime_ns, dev, ino, subvol, subvol_uuid FROM files WHERE location_id = ?1 AND path = ?2",
@@ -2197,6 +2214,26 @@ fn scan_opened_remote(
                  OR length(subvol_uuid) <> 32 OR subvol_uuid GLOB '*[^0-9a-fA-F]*')",
             )
             .map_err(db_err)?;
+        let mut invalidate_conflicting_links = tx
+            .prepare_cached(
+                "UPDATE files SET sample = NULL, full = NULL, md5 = NULL, sha1 = NULL, \
+                 algo = 'blake3', evidence_invalidated = 1 \
+                 WHERE location_id = ?1 AND ino <> 0 AND coordinate_version <> 0 \
+                 AND EXISTS (\
+                     SELECT 1 FROM temp.remote_inserted_links AS inserted \
+                     WHERE inserted.ino = files.ino \
+                     AND (inserted.subvol <= 0 OR files.subvol <= 0 OR files.subvol_uuid IS NULL \
+                     OR files.subvol = inserted.subvol OR length(files.subvol_uuid) <> 32 \
+                     OR files.subvol_uuid GLOB '*[^0-9a-fA-F]*') \
+                     AND (files.size <> inserted.size OR files.mtime_ns <> inserted.mtime_ns OR ?2 = 0))",
+            )
+            .map_err(db_err)?;
+        let mut record_inserted_link = tx
+            .prepare_cached(
+                "INSERT INTO temp.remote_inserted_links (size, mtime_ns, ino, subvol) \
+                 VALUES (?1, ?2, ?3, ?4)",
+            )
+            .map_err(db_err)?;
         let mut touch_links = tx
             .prepare_cached(
                 "UPDATE files SET dev = ?2, subvol = ?5 WHERE location_id = ?1 AND (?5 > 0 OR dev = ?3) AND ino = ?4 \
@@ -2204,6 +2241,7 @@ fn scan_opened_remote(
             )
             .map_err(db_err)?;
         let mut invalidated_links = Vec::new();
+        let mut inserted_link_count = 0usize;
         let mut dev_updates = Vec::new();
         for f in &listing.files {
             if progress.cancelled() {
@@ -2246,6 +2284,12 @@ fn scan_opened_remote(
                         ])
                         .map_err(db_err)?;
                     sum.new += 1;
+                    if ino != 0 {
+                        record_inserted_link
+                            .execute(params![size, mtime, ino, f.subvol])
+                            .map_err(db_err)?;
+                        inserted_link_count += 1;
+                    }
                 }
                 Some((osize, omtime, odev, oino, osubvol, ouuid))
                     if (osize, omtime, oino) == (size, mtime, ino)
@@ -2408,6 +2452,23 @@ fn scan_opened_remote(
                     .map_err(db_err)?;
             }
         }
+        // A newly inserted row has no previous state in this location, so it
+        // is not mutation evidence by itself. Its exact coordinates can still
+        // conflict with a possible alias recorded through another uncertain
+        // fallback root; those two states cannot both describe the same
+        // current hardlink inode. Withdraw the older digest in that conflict,
+        // but never rewrite the other row's coordinates. Coarse scan mtimes
+        // cannot rule the conflict out.
+        let mtimes_exact = if listing.mtimes_exact { 1 } else { 0 };
+        if inserted_link_count != 0 {
+            for invalidation_loc in &invalidation_locations {
+                invalidate_conflicting_links
+                    .execute(params![invalidation_loc, mtimes_exact])
+                    .map_err(db_err)?;
+            }
+        }
+        tx.execute("DELETE FROM temp.remote_inserted_links", [])
+            .map_err(db_err)?;
     }
     sum.complete = listing.complete && !progress.cancelled();
     if sum.complete {

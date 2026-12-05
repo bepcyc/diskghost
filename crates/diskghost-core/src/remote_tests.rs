@@ -4298,6 +4298,268 @@ fn positive_tree_without_uuid_invalidates_aliases_across_fallback_locations() {
 
 #[test]
 #[cfg(unix)]
+fn first_scan_positive_tree_without_uuid_invalidates_existing_fallback_alias() {
+    if !local_target_ok() {
+        return;
+    }
+    let e = Estate::new("agent-first-scan-positive-tree-fallback");
+    let root = e.loc("r");
+    let a = root.join("a/x.bin");
+    let b = root.join("b/y.bin");
+    write(&a, b"aaaa");
+    std::fs::create_dir_all(b.parent().unwrap()).unwrap();
+    std::fs::hard_link(&a, &b).unwrap();
+    write(&e.loc("lv").join("copy.bin"), b"aaaa");
+    e.add("lv");
+
+    let x = UuidControlledAgent::new();
+    x.missing_fsid.store(true, AtomicOrdering::SeqCst);
+    x.dev.store(43, AtomicOrdering::SeqCst);
+    let b_url = format!("ssh://local/{}", root.join("b").display());
+    let first = e
+        .add_remote_via(&b_url, &x, AgentMode::Auto, Some(&test_bin()))
+        .unwrap();
+    assert_eq!((first.new, first.hashed), (1, Some(1)), "{first:?}");
+    let before: (i64, i64, i64) = e
+        .idx
+        .conn
+        .query_row(
+            "SELECT location_id, mtime_ns, ino FROM files WHERE path = 'y.bin'",
+            [],
+            |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
+        )
+        .unwrap();
+
+    std::fs::write(&a, b"bbbb").unwrap();
+    x.dev.store(44, AtomicOrdering::SeqCst);
+    x.missing_uuid.store(true, AtomicOrdering::SeqCst);
+    let a_url = format!("ssh://local/{}", root.join("a").display());
+    let first_scan = e
+        .add_remote_via(&a_url, &x, AgentMode::Auto, Some(&test_bin()))
+        .unwrap();
+    assert_eq!(
+        (first_scan.new, first_scan.changed, first_scan.hashed),
+        (1, 0, Some(1)),
+        "the conflicting alias is first seen only after the mutation: {first_scan:?}"
+    );
+
+    let alias: FallbackAliasRow = e
+        .idx
+        .conn
+        .query_row(
+            "SELECT location_id, full, evidence_invalidated, mtime_ns, dev, ino, subvol, subvol_uuid \
+             FROM files WHERE path = 'y.bin'",
+            [],
+            |r| {
+                Ok((
+                    r.get(0)?,
+                    r.get(1)?,
+                    r.get(2)?,
+                    r.get(3)?,
+                    r.get(4)?,
+                    r.get(5)?,
+                    r.get(6)?,
+                    r.get(7)?,
+                ))
+            },
+        )
+        .unwrap();
+    assert_eq!(
+        alias,
+        (
+            before.0,
+            None,
+            true,
+            before.1,
+            43,
+            before.2,
+            UuidControlledAgent::TREE,
+            Some(UuidControlledAgent::UUID.to_string())
+        ),
+        "a first scan in another fallback root must invalidate conflicting stale alias evidence: {alias:?}"
+    );
+
+    let report = e.report(&crate::index_report::IndexReportOptions {
+        min_size: 1,
+        ..Default::default()
+    });
+    let local_copy = e.loc("lv").join("copy.bin");
+    let local_copy = local_copy.to_str().unwrap();
+    assert!(
+        !report.groups.iter().any(|g| g
+            .copies
+            .iter()
+            .any(|c| c.path.as_path() == std::path::Path::new(local_copy))),
+        "stale first-scan fallback alias evidence became a confirmed duplicate: {report:#?}"
+    );
+}
+
+#[test]
+#[cfg(unix)]
+fn first_scan_overlapping_fallback_root_invalidates_narrow_alias() {
+    if !local_target_ok() {
+        return;
+    }
+    let e = Estate::new("agent-overlapping-fallback-root");
+    let root = e.loc("r");
+    let narrow_file = root.join("b/y.bin");
+    write(&narrow_file, b"aaaa");
+    write(&e.loc("lv").join("copy.bin"), b"aaaa");
+    e.add("lv");
+
+    let x = UuidControlledAgent::new();
+    x.missing_fsid.store(true, AtomicOrdering::SeqCst);
+    x.dev.store(43, AtomicOrdering::SeqCst);
+    let narrow_url = format!("ssh://local/{}", root.join("b").display());
+    let first = e
+        .add_remote_via(&narrow_url, &x, AgentMode::Auto, Some(&test_bin()))
+        .unwrap();
+    assert_eq!((first.new, first.hashed), (1, Some(1)), "{first:?}");
+    let before: (i64, i64, i64) = e
+        .idx
+        .conn
+        .query_row(
+            "SELECT location_id, mtime_ns, ino FROM files WHERE path = 'y.bin'",
+            [],
+            |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
+        )
+        .unwrap();
+
+    std::fs::write(&narrow_file, b"bbbb").unwrap();
+    x.dev.store(44, AtomicOrdering::SeqCst);
+    x.missing_uuid.store(true, AtomicOrdering::SeqCst);
+    let parent_url = format!("ssh://local/{}", root.display());
+    let parent_scan = e
+        .add_remote_via(&parent_url, &x, AgentMode::Auto, Some(&test_bin()))
+        .unwrap();
+    assert_eq!(
+        (parent_scan.new, parent_scan.changed, parent_scan.hashed),
+        (1, 0, Some(1)),
+        "the overlapping parent root first sees the mutated file: {parent_scan:?}"
+    );
+
+    let narrow: FallbackAliasRow = e
+        .idx
+        .conn
+        .query_row(
+            "SELECT location_id, full, evidence_invalidated, mtime_ns, dev, ino, subvol, subvol_uuid \
+             FROM files WHERE path = 'y.bin'",
+            [],
+            |r| {
+                Ok((
+                    r.get(0)?,
+                    r.get(1)?,
+                    r.get(2)?,
+                    r.get(3)?,
+                    r.get(4)?,
+                    r.get(5)?,
+                    r.get(6)?,
+                    r.get(7)?,
+                ))
+            },
+        )
+        .unwrap();
+    assert_eq!(
+        narrow,
+        (
+            before.0,
+            None,
+            true,
+            before.1,
+            43,
+            before.2,
+            UuidControlledAgent::TREE,
+            Some(UuidControlledAgent::UUID.to_string())
+        ),
+        "the overlapping parent scan must invalidate the narrow stale alias evidence: {narrow:?}"
+    );
+
+    let parent: (Option<Vec<u8>>, bool, i64, Option<String>) = e
+        .idx
+        .conn
+        .query_row(
+            "SELECT full, evidence_invalidated, dev, subvol_uuid FROM files WHERE path = 'b/y.bin'",
+            [],
+            |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?)),
+        )
+        .unwrap();
+    assert_eq!(
+        parent,
+        (
+            Some(blake3::hash(b"bbbb").as_bytes().to_vec()),
+            false,
+            44,
+            None
+        ),
+        "the parent row itself must keep the fresh digest and unrewritten missing UUID evidence: {parent:?}"
+    );
+
+    let report = e.report(&crate::index_report::IndexReportOptions {
+        min_size: 1,
+        ..Default::default()
+    });
+    let local_copy = e.loc("lv").join("copy.bin");
+    let local_copy = local_copy.to_str().unwrap();
+    assert!(
+        !report.groups.iter().any(|g| g
+            .copies
+            .iter()
+            .any(|c| c.path.as_path() == std::path::Path::new(local_copy))),
+        "stale overlapping-root alias evidence became a confirmed duplicate: {report:#?}"
+    );
+}
+
+#[test]
+#[cfg(unix)]
+fn first_scan_without_coordinate_conflict_preserves_fallback_alias_digest() {
+    if !local_target_ok() {
+        return;
+    }
+    let e = Estate::new("agent-first-scan-no-conflict-fallback");
+    let root = e.loc("r");
+    let a = root.join("a/x.bin");
+    let b = root.join("b/y.bin");
+    write(&a, b"aaaa");
+    std::fs::create_dir_all(b.parent().unwrap()).unwrap();
+    std::fs::hard_link(&a, &b).unwrap();
+    write(&e.loc("lv").join("copy.bin"), b"aaaa");
+    e.add("lv");
+
+    let x = UuidControlledAgent::new();
+    x.missing_fsid.store(true, AtomicOrdering::SeqCst);
+    x.dev.store(43, AtomicOrdering::SeqCst);
+    let b_url = format!("ssh://local/{}", root.join("b").display());
+    let first = e
+        .add_remote_via(&b_url, &x, AgentMode::Auto, Some(&test_bin()))
+        .unwrap();
+    assert_eq!((first.new, first.hashed), (1, Some(1)), "{first:?}");
+
+    x.dev.store(44, AtomicOrdering::SeqCst);
+    x.missing_uuid.store(true, AtomicOrdering::SeqCst);
+    let a_url = format!("ssh://local/{}", root.join("a").display());
+    let first_scan = e
+        .add_remote_via(&a_url, &x, AgentMode::Auto, Some(&test_bin()))
+        .unwrap();
+    assert_eq!((first_scan.new, first_scan.hashed), (1, Some(1)));
+
+    let alias: (Option<Vec<u8>>, bool) = e
+        .idx
+        .conn
+        .query_row(
+            "SELECT full, evidence_invalidated FROM files WHERE path = 'y.bin'",
+            [],
+            |r| Ok((r.get(0)?, r.get(1)?)),
+        )
+        .unwrap();
+    assert_eq!(
+        alias,
+        (Some(blake3::hash(b"aaaa").as_bytes().to_vec()), false),
+        "volatile dev/missing UUID alone is not mutation evidence when exact size+mtime still agree: {alias:?}"
+    );
+}
+
+#[test]
+#[cfg(unix)]
 fn filesystem_wide_scan_invalidates_aliases_across_fallback_locations() {
     if !local_target_ok() {
         return;
