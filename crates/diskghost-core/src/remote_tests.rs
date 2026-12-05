@@ -2015,6 +2015,15 @@ fn an_agent_only_host_is_online_through_the_agent_tier() {
         "ssh://dg-test/deadbeef",
         Some(&b)
     ));
+    // No configured scan agent means no agent fallback at all: a frontend
+    // must never upload an executable that cannot serve the agent protocol.
+    assert!(!remote_location_online_agent(
+        &h,
+        "ssh://dg-test",
+        "/storage",
+        uuid,
+        None
+    ));
     // adb is deliberately shell-only; without shell tools it stays offline
     // rather than secretly changing transport rules.
     assert!(!remote_location_online_agent(

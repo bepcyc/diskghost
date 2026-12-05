@@ -68,8 +68,8 @@ pub use index::{
     FIND_MAX_LIMIT,
 };
 pub use index_report::{
-    index_dupes, GroupCopy, HashStats, IndexDupesReport, IndexGroup, IndexReportOptions,
-    LocationSingles, ReportLocation, Suggest, Unverifiable, UnverifiableCopy,
+    index_dupes, index_dupes_using_agent, GroupCopy, HashStats, IndexDupesReport, IndexGroup,
+    IndexReportOptions, LocationSingles, ReportLocation, Suggest, Unverifiable, UnverifiableCopy,
 };
 pub use plan::{make_plan, Plan, PLAN_VERSION};
 pub use policy::{Distinct, Policy};

@@ -611,7 +611,7 @@ impl Index {
     /// locations are probed as usual.
     pub fn status_without_remote_probe(&self) -> io::Result<Vec<LocationStatus>> {
         self.status_with(&Probe {
-            remote_online: &|_, _, _| false,
+            remote_online: &|_, _, _, _| false,
             ..Probe::REAL
         })
     }
@@ -632,7 +632,7 @@ impl Index {
             .conn
             .prepare(
                 "SELECT l.uuid, l.host, l.role, l.root, l.last_seen, \
-                        COUNT(f.path), COALESCE(SUM(f.size), 0), l.id \
+                        COUNT(f.path), COALESCE(SUM(f.size), 0), l.id, l.transport \
                  FROM locations l LEFT JOIN files f ON f.location_id = l.id \
                  GROUP BY l.id ORDER BY l.root, l.uuid",
             )
@@ -648,12 +648,14 @@ impl Index {
                     r.get::<_, i64>(5)?,
                     r.get::<_, i64>(6)?,
                     r.get::<_, i64>(7)?,
+                    r.get::<_, String>(8)?,
                 ))
             })
             .map_err(db_err)?;
         let mut out = Vec::new();
         for row in rows {
-            let (uuid, host, role, root, last_seen, files, bytes, id) = row.map_err(db_err)?;
+            let (uuid, host, role, root, last_seen, files, bytes, id, transport) =
+                row.map_err(db_err)?;
             let root = PathBuf::from(root);
             let roots = scan_roots(&self.conn, id)?
                 .iter()
@@ -661,7 +663,7 @@ impl Index {
                 .collect();
             let online = if crate::remote::is_remote_host(&host) {
                 root.to_str()
-                    .is_some_and(|r| (probe.remote_online)(&host, r, &uuid))
+                    .is_some_and(|r| (probe.remote_online)(&host, r, &uuid, &transport))
             } else {
                 (probe.online)(&root, &uuid)
             };
@@ -1124,8 +1126,9 @@ pub(crate) struct Probe<'a> {
     pub(crate) rotational: &'a dyn Fn(&Path) -> bool,
     /// Told every file whose content is read.
     pub(crate) on_read: &'a (dyn Fn(&Path) + Sync),
-    /// Whether a remote location (`host` column, root) is reachable now.
-    pub(crate) remote_online: &'a dyn Fn(&str, &str, &str) -> bool,
+    /// Whether a remote location (`host` column, root, uuid, scan transport)
+    /// is reachable now.
+    pub(crate) remote_online: &'a dyn Fn(&str, &str, &str, &str) -> bool,
     /// Runs `zfs` with these arguments (the ZFS delta only).
     pub(crate) zfs: &'a dyn Fn(&[String]) -> io::Result<String>,
     /// Link count of a file inside a snapshot (`<mnt>/.zfs/snapshot/…`).
@@ -1165,7 +1168,7 @@ impl Probe<'static> {
         cow: &is_cow_fs,
         rotational: &crate::rotational::is_rotational,
         on_read: &no_read,
-        remote_online: &crate::remote::ssh_online,
+        remote_online: &crate::remote::ssh_online_transport,
         zfs: &crate::zfs::run_zfs,
         snap_nlink: &snap_nlink,
         cap_sys_admin: &crate::xfs::has_cap_sys_admin,

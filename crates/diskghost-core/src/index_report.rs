@@ -216,6 +216,30 @@ pub fn index_dupes(
     report_with(idx, opts, progress, &Probe::REAL)
 }
 
+/// [`index_dupes`] using `bin` when a remote availability check needs the
+/// agent tier. Front-ends whose own executable cannot serve `diskghost agent`
+/// (the GUI) pass their CLI sidecar here, exactly as they do for scanning.
+/// `None` deliberately means no agent fallback, never "upload this frontend".
+pub fn index_dupes_using_agent(
+    idx: &Index,
+    opts: &IndexReportOptions,
+    progress: &Progress,
+    bin: Option<&crate::remote::AgentBinary>,
+) -> io::Result<IndexDupesReport> {
+    let remote_online = |host: &str, root: &str, uuid: &str, transport: &str| {
+        crate::remote::ssh_online_agent_transport(host, root, uuid, transport, bin)
+    };
+    report_with(
+        idx,
+        opts,
+        progress,
+        &Probe {
+            remote_online: &remote_online,
+            ..Probe::REAL
+        },
+    )
+}
+
 /// [`index_dupes`] asking `probe` instead of the machine.
 pub(crate) fn report_with(
     idx: &Index,
@@ -481,7 +505,7 @@ fn load_locations(idx: &Index, probe: &Probe) -> io::Result<Vec<Loc>> {
     let mut st = idx
         .conn
         .prepare(
-            "SELECT id, uuid, root, role, cow, host, ino_stable FROM locations \
+            "SELECT id, uuid, root, role, cow, host, ino_stable, transport FROM locations \
              ORDER BY root, uuid",
         )
         .map_err(db_err)?;
@@ -495,18 +519,19 @@ fn load_locations(idx: &Index, probe: &Probe) -> io::Result<Vec<Loc>> {
                 r.get::<_, Option<i64>>(4)?,
                 r.get::<_, String>(5)?,
                 r.get::<_, bool>(6)?,
+                r.get::<_, String>(7)?,
             ))
         })
         .map_err(db_err)?;
     let mut out = Vec::new();
     for row in rows {
-        let (id, uuid, root, role, cow, host, ino_stable) = row.map_err(db_err)?;
+        let (id, uuid, root, role, cow, host, ino_stable, transport) = row.map_err(db_err)?;
         let root = PathBuf::from(root);
         // A remote root is a path on another machine: never stat'ed here.
         let remote = is_remote_host(&host);
         let available = if remote {
             root.to_str()
-                .is_some_and(|r| (probe.remote_online)(&host, r, &uuid))
+                .is_some_and(|r| (probe.remote_online)(&host, r, &uuid, &transport))
         } else {
             (probe.online)(&root, &uuid)
         };

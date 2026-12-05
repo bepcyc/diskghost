@@ -213,8 +213,9 @@ impl Estate {
         let reads = &self.reads;
         let on_read = move |p: &Path| reads.lock().unwrap().push(p.to_path_buf());
         let down = &self.hosts_down;
-        let remote_online =
-            move |host: &str, _root: &str, _uuid: &str| !down.lock().unwrap().contains(host);
+        let remote_online = move |host: &str, _root: &str, _uuid: &str, _transport: &str| {
+            !down.lock().unwrap().contains(host)
+        };
         let zfs = |args: &[String]| -> io::Result<String> {
             let mut z = self.zfs.lock().unwrap();
             z.calls.push(args.to_vec());

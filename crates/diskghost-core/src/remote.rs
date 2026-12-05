@@ -1448,7 +1448,7 @@ pub fn remote_online(x: &dyn RemoteExec, root: &str) -> bool {
 /// filesystem namespace*. A bare `test -d` is not enough for a bind mount:
 /// after a rebind the same path exists but exposes another subtree.
 pub fn remote_location_online(x: &dyn RemoteExec, host: &str, root: &str, uuid: &str) -> bool {
-    remote_location_online_agent(x, host, root, uuid, AgentBinary::current().as_ref())
+    remote_location_online_lazy(x, host, root, uuid, &AgentBinary::current)
 }
 
 /// [`remote_location_online`] with an explicit agent binary (tests).
@@ -1463,6 +1463,16 @@ pub fn remote_location_online_agent(
     root: &str,
     uuid: &str,
     bin: Option<&AgentBinary>,
+) -> bool {
+    remote_location_online_lazy(x, host, root, uuid, &|| bin.cloned())
+}
+
+fn remote_location_online_lazy(
+    x: &dyn RemoteExec,
+    host: &str,
+    root: &str,
+    uuid: &str,
+    bin: &dyn Fn() -> Option<AgentBinary>,
 ) -> bool {
     if !remote_online(x, root) {
         return false;
@@ -1501,8 +1511,8 @@ pub fn remote_location_online_agent(
     if host.starts_with("adb://") {
         return false;
     }
-    let Some(bin) = bin else { return false };
-    let Ok(agent_path) = ensure_agent_why(x, &info, bin) else {
+    let Some(bin) = bin() else { return false };
+    let Ok(agent_path) = ensure_agent_why(x, &info, &bin) else {
         return false;
     };
     let Some(agent_path) = agent_path.to_str() else {
@@ -1522,21 +1532,68 @@ pub fn remote_location_online_agent(
 /// (`ssh://h` or `adb://serial`). Kept under the historical name because
 /// the index probe is generic over remote schemes.
 pub fn ssh_online(host: &str, root: &str, uuid: &str) -> bool {
-    let Some((scheme, h)) = host.split_once("://") else {
+    let Some(x) = real_exec_for_host(host) else {
         return false;
     };
-    let x = match scheme {
-        "ssh" if validate_remote_host(h).is_ok() => RealExec::Ssh(SshExec::new(h)),
+    remote_location_online(&x, host, root, uuid)
+}
+
+/// [`ssh_online`] with the agent binary a front-end uses for remote scans.
+/// `None` means no agent fallback at all: a front-end whose own executable
+/// cannot serve the agent must not upload itself accidentally.
+pub fn ssh_online_agent(host: &str, root: &str, uuid: &str, bin: Option<&AgentBinary>) -> bool {
+    let Some(x) = real_exec_for_host(host) else {
+        return false;
+    };
+    remote_location_online_agent(&x, host, root, uuid, bin)
+}
+
+/// [`ssh_online`] for an indexed row whose scan transport is recorded.
+/// Only `transport == "agent"` may use the agent tier: availability checks
+/// must follow the transport that made the rows, never silently turn a
+/// shell location into an agent-uploading one.
+pub fn ssh_online_transport(host: &str, root: &str, uuid: &str, transport: &str) -> bool {
+    if transport == "agent" {
+        ssh_online(host, root, uuid)
+    } else {
+        ssh_online_shell(host, root, uuid)
+    }
+}
+
+/// [`ssh_online_transport`] with the front-end's scan agent, mirroring
+/// [`ssh_online_agent`].
+pub fn ssh_online_agent_transport(
+    host: &str,
+    root: &str,
+    uuid: &str,
+    transport: &str,
+    bin: Option<&AgentBinary>,
+) -> bool {
+    if transport == "agent" {
+        ssh_online_agent(host, root, uuid, bin)
+    } else {
+        ssh_online_shell(host, root, uuid)
+    }
+}
+
+fn ssh_online_shell(host: &str, root: &str, uuid: &str) -> bool {
+    let Some(x) = real_exec_for_host(host) else {
+        return false;
+    };
+    remote_location_online_agent(&x, host, root, uuid, None)
+}
+
+fn real_exec_for_host(host: &str) -> Option<RealExec> {
+    let (scheme, h) = host.split_once("://")?;
+    match scheme {
+        "ssh" if validate_remote_host(h).is_ok() => Some(RealExec::Ssh(SshExec::new(h))),
         "adb" if validate_adb_serial(h).is_ok() => {
             let a = AdbExec::new(h);
-            if a.connect().is_err() {
-                return false;
-            }
-            RealExec::Adb(a)
+            a.connect().ok()?;
+            Some(RealExec::Adb(a))
         }
-        _ => return false,
-    };
-    remote_location_online(&x, host, root, uuid)
+        _ => None,
+    }
 }
 
 // ---- the agent tier (M5) ---------------------------------------------
