@@ -7,11 +7,11 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, RwLock};
 
 use diskghost_core::{
-    diff, disk_space, index_remote_using, index_scan, is_mount_point, reclaim,
-    remove_path, validate_globs, DiffReport, DirSize, FileStats, GroupCopy, HashStats, Index,
-    IndexGroup, IndexReportOptions, LocationStatus, Options, Progress, ReclaimAction,
-    ReclaimReport, RemoveMode, RemoveReport, Role, ScanReport, ScanSummary, ScanTree, Snapshot,
-    Suggest, FIND_DEFAULT_LIMIT, FIND_MAX_LIMIT,
+    diff, disk_space, index_remote_using, index_scan, is_mount_point, reclaim, remove_path,
+    validate_globs, DiffReport, DirSize, FileStats, GroupCopy, HashStats, Index, IndexGroup,
+    IndexReportOptions, LocationStatus, Options, Progress, ReclaimAction, ReclaimReport,
+    RemoveMode, RemoveReport, Role, ScanReport, ScanSummary, ScanTree, Snapshot, Suggest,
+    FIND_DEFAULT_LIMIT, FIND_MAX_LIMIT,
 };
 use serde::{Deserialize, Serialize};
 use tauri::{Emitter, LogicalSize, Manager};
@@ -803,13 +803,9 @@ async fn find_dupes(
             singles_paths: false,
         };
         let bin = agent_binary();
-        let report = diskghost_core::index_dupes_using_agent(
-            &idx,
-            &opts,
-            &running.progress,
-            bin.as_ref(),
-        )
-        .map_err(|e| e.to_string())?;
+        let report =
+            diskghost_core::index_dupes_using_agent(&idx, &opts, &running.progress, bin.as_ref())
+                .map_err(|e| e.to_string())?;
         let limit = limit
             .unwrap_or(INDEX_DUPES_DEFAULT_LIMIT)
             .clamp(1, INDEX_DUPES_MAX_LIMIT);

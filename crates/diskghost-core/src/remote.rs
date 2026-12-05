@@ -1257,7 +1257,8 @@ fn stat_remote_paths(
             if let [size, secs, dev, ino] = nums.as_slice() {
                 out[i] = Some(RemotePathStat {
                     size: *size,
-                    mtime_secs: *secs,
+                    mtime_ns: secs.saturating_mul(1_000_000_000),
+                    mtime_exact: false,
                     dev: *dev,
                     ino: *ino,
                     is_dir: false,
@@ -2104,12 +2105,14 @@ pub struct AgentFs {
     pub rotational: bool,
 }
 
-/// Metadata evidence for one remote path, with mtime precision limited to
-/// whole seconds because the shell fallback cannot portably offer more.
+/// Metadata evidence for one remote path. The agent tier reports nanoseconds;
+/// the portable shell fallback knows only whole seconds, so `mtime_exact`
+/// records whether the nanosecond value is exact or merely second precision.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) struct RemotePathStat {
     pub(crate) size: u64,
-    pub(crate) mtime_secs: u64,
+    pub(crate) mtime_ns: u64,
+    pub(crate) mtime_exact: bool,
     pub(crate) dev: u64,
     pub(crate) ino: u64,
     pub(crate) is_dir: bool,
@@ -2256,7 +2259,8 @@ impl AgentExec<'_> {
                     p.to_string(),
                     RemotePathStat {
                         size,
-                        mtime_secs: mtime_ns / 1_000_000_000,
+                        mtime_ns,
+                        mtime_exact: true,
                         dev,
                         ino,
                         is_dir: s["dir"] == true,
@@ -2666,28 +2670,6 @@ impl Opened<'_> {
         match &self.tier {
             Tier::Agent(a) => a.stat_paths(paths),
             Tier::Shell(c) => stat_remote_paths(self.x, c, paths),
-        }
-    }
-
-    /// Whether an absolute remote path is a directory. `None` means the
-    /// transport cannot answer safely (for example a shell-unsafe path).
-    pub(crate) fn is_dir(&self, path: &str) -> io::Result<Option<bool>> {
-        match &self.tier {
-            Tier::Agent(a) => Ok(a
-                .stat_paths(&[path.to_string()])?
-                .first()
-                .map(|st| st.is_some_and(|st| st.is_dir))),
-            Tier::Shell(_) => {
-                if !shell_safe(path) {
-                    return Ok(None);
-                }
-                let out = run(self.x, &["test", "-d", path])?;
-                match out.code {
-                    0 => Ok(Some(true)),
-                    1 => Ok(Some(false)),
-                    _ => Ok(None),
-                }
-            }
         }
     }
 

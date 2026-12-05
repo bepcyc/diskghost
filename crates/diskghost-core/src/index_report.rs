@@ -604,12 +604,16 @@ fn load_colliding(idx: &Index, min: u64, at: &HashMap<i64, usize>) -> io::Result
     let mut st = idx
         .conn
         .prepare(&format!(
-            "SELECT location_id, path, size, mtime_ns, dev, ino, sample, full, algo, racy, md5, sha1 \
-                 FROM files \
-                 WHERE size >= ?1 AND {NOT_QUARANTINED} AND size IN \
-                   (SELECT size FROM files WHERE size >= ?1 AND {NOT_QUARANTINED} \
-                    GROUP BY size HAVING COUNT(*) > 1) \
-                 ORDER BY location_id, path"
+            "SELECT f.location_id, f.path, f.size, f.mtime_ns, f.dev, f.ino, f.sample, f.full, f.algo, f.racy, f.md5, f.sha1 \
+                 FROM files f JOIN locations l ON l.id = f.location_id \
+                 WHERE f.size >= ?1 AND {NOT_QUARANTINED} \
+                   AND (f.coordinate_version <> 0 OR (l.host NOT LIKE 'ssh://%' AND l.host NOT LIKE 'adb://%')) \
+                   AND f.size IN \
+                   (SELECT f2.size FROM files f2 JOIN locations l2 ON l2.id = f2.location_id \
+                    WHERE f2.size >= ?1 AND {NOT_QUARANTINED} \
+                      AND (f2.coordinate_version <> 0 OR (l2.host NOT LIKE 'ssh://%' AND l2.host NOT LIKE 'adb://%')) \
+                    GROUP BY f2.size HAVING COUNT(*) > 1) \
+                 ORDER BY f.location_id, f.path"
         ))
         .map_err(db_err)?;
     let rows = st
@@ -1562,11 +1566,15 @@ fn singles(
     let mut st = idx
         .conn
         .prepare(&format!(
-            "SELECT location_id, path, size FROM files \
-                 WHERE size >= ?1 AND {NOT_QUARANTINED} AND size IN \
-                   (SELECT size FROM files WHERE size >= ?1 AND {NOT_QUARANTINED} \
-                    GROUP BY size HAVING COUNT(*) = 1) \
-                 ORDER BY location_id, path"
+            "SELECT f.location_id, f.path, f.size FROM files f JOIN locations l ON l.id = f.location_id \
+                 WHERE f.size >= ?1 AND {NOT_QUARANTINED} \
+                   AND (f.coordinate_version <> 0 OR (l.host NOT LIKE 'ssh://%' AND l.host NOT LIKE 'adb://%')) \
+                   AND f.size IN \
+                   (SELECT f2.size FROM files f2 JOIN locations l2 ON l2.id = f2.location_id \
+                    WHERE f2.size >= ?1 AND {NOT_QUARANTINED} \
+                      AND (f2.coordinate_version <> 0 OR (l2.host NOT LIKE 'ssh://%' AND l2.host NOT LIKE 'adb://%')) \
+                    GROUP BY f2.size HAVING COUNT(*) = 1) \
+                 ORDER BY f.location_id, f.path"
         ))
         .map_err(db_err)?;
     let unique = st
@@ -1734,8 +1742,8 @@ mod tests {
         e.idx
             .conn
             .execute(
-                "INSERT INTO files (location_id, path, size, mtime_ns, dev, ino, algo, full, seen) \
-                 VALUES (?1, 'shared.bin', ?2, 1, 0, 1, 'md5', ?3, 1)",
+                "INSERT INTO files (location_id, path, size, mtime_ns, dev, ino, algo, full, seen, coordinate_version) \
+                 VALUES (?1, 'shared.bin', ?2, 1, 0, 1, 'md5', ?3, 1, 1)",
                 rusqlite::params![
                     loc,
                     BIG as i64,

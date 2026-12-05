@@ -3556,7 +3556,11 @@ fn agent_stat_paths_answer_aligned_file_directory_and_missing_metadata() {
         use std::os::unix::fs::MetadataExt;
         let st = stats[0].expect("file stat");
         assert_eq!(st.size, 3);
-        assert_eq!(st.mtime_secs, meta.mtime() as u64);
+        assert_eq!(
+            st.mtime_ns,
+            meta.mtime() as u64 * 1_000_000_000 + meta.mtime_nsec() as u64
+        );
+        assert!(st.mtime_exact);
         assert_eq!(st.dev, meta.dev());
         assert_eq!(st.ino, meta.ino());
         assert!(!st.is_dir);
@@ -4290,4 +4294,238 @@ fn a_live_listing_on_real_tools_ends_with_exact_counts() {
     assert_eq!(l.files.len(), 2);
     assert_eq!(p.files(), 2);
     assert_eq!(p.bytes(), l.files.iter().map(|f| f.size).sum::<u64>());
+}
+
+#[test]
+fn unproven_collision_debris_does_not_consume_a_proven_legacy_row() {
+    let scan = "/storage/remote";
+    let trigger = format!("{scan}/trigger");
+    let file = format!("{scan}/indexed/shared.bin");
+    let h = btrfs_boundary_fixture(scan);
+    let ino = h.put(&file, b"f", T0);
+    h.put(&format!("{trigger}/t.bin"), b"t", T0);
+    let e = Estate::new("review1801-unproven-collision-order");
+    let uuid = "ssh://dg-test/b7f5ca11";
+    let loc = seed_remote_location(&e, uuid, "/");
+    let digest = FakeHost::digest("md5sum", b"f");
+    seed_file(
+        &e,
+        loc,
+        "indexed/shared.bin",
+        1,
+        0,
+        ino,
+        Some(digest.clone()),
+    );
+    // Index debris already occupies the corrected coordinate, but live
+    // metadata proves neither coordinate interpretation for it. The proved
+    // legacy row must win after that debris is discarded.
+    e.idx
+        .conn
+        .execute(
+            "INSERT INTO files (location_id, path, size, mtime_ns, dev, ino, algo, full, seen) \
+             VALUES (?1, 'storage/remote/indexed/shared.bin', 999, ?2, 0, ?3, 'md5', ?4, 1)",
+            rusqlite::params![loc, T0 as i64, ino as i64 + 999, vec![9u8; 16]],
+        )
+        .unwrap();
+
+    let outcome = scan_unless_covered(&e, &trigger, &h);
+    assert!(matches!(
+        outcome,
+        crate::index::RemoteIndexOutcome::Indexed(_)
+    ));
+    let row = match e.idx.conn.query_row(
+        "SELECT path, full FROM files \
+         WHERE location_id = ?1 AND path = 'storage/remote/indexed/shared.bin'",
+        [loc],
+        |r| Ok((r.get::<_, String>(0)?, r.get::<_, Vec<u8>>(1)?)),
+    ) {
+        Ok(v) => Some(v),
+        Err(rusqlite::Error::QueryReturnedNoRows) => None,
+        Err(e) => panic!("query failed: {e}"),
+    };
+    assert_eq!(
+        row,
+        Some(("storage/remote/indexed/shared.bin".to_string(), digest)),
+        "the live-proven legacy row must survive removal of unproven collision debris"
+    );
+}
+
+#[test]
+fn an_unproven_row_does_not_inherit_a_mixed_scan_root_generation() {
+    let scan = "/storage/remote";
+    let trigger = format!("{scan}/trigger");
+    let h = btrfs_boundary_fixture(scan);
+    let correct_ino = h.put("/indexed/correct.bin", b"c", T0);
+    let lost = format!("{scan}/indexed/lost.bin");
+    let lost_ino = h.put(&lost, b"l", T0);
+    h.remove(&lost);
+    h.put(&format!("{trigger}/t.bin"), b"t", T0);
+
+    let e = Estate::new("review1801-mixed-root-inheritance");
+    let uuid = "ssh://dg-test/b7f5ca11";
+    let loc = seed_remote_location(&e, uuid, "/");
+    seed_scan_root(&e, loc, "indexed");
+    seed_file(
+        &e,
+        loc,
+        "indexed/correct.bin",
+        1,
+        0,
+        correct_ino,
+        Some(vec![7u8; 16]),
+    );
+    seed_file(
+        &e,
+        loc,
+        "indexed/lost.bin",
+        1,
+        0,
+        lost_ino,
+        Some(vec![8u8; 16]),
+    );
+
+    let outcome = scan_unless_covered(&e, &trigger, &h);
+    assert!(matches!(
+        outcome,
+        crate::index::RemoteIndexOutcome::Indexed(_)
+    ));
+    let paths = seed_file_paths(&e, loc);
+    assert!(
+        paths.contains(&"indexed/correct.bin".to_string()),
+        "the live-proven correct row should survive: {paths:?}"
+    );
+    assert!(
+        !paths.contains(&"indexed/lost.bin".to_string()),
+        "an unreadable/missing row cannot inherit one coordinate generation from a mixed scan root; \
+         keeping it at this coordinate recreates phantom evidence: {paths:?}"
+    );
+}
+
+#[test]
+fn unknown_boundary_rows_do_not_enter_the_dupes_report() {
+    let scan = "/storage/remote";
+    let trigger = format!("{scan}/trigger");
+    let file = format!("{scan}/indexed/shared.bin");
+    let mut h = btrfs_boundary_fixture(scan);
+    // The target has a statfs id, but the enclosing mount does not yield one:
+    // the boundary is neither proved nor disproved. That is exactly the case
+    // that must not turn unknown coordinates into report evidence.
+    h.fsid = None;
+    let ino = h.put(&file, b"f", T0);
+    h.put(&format!("{trigger}/trigger.bin"), b"trigger", T0 + 1);
+
+    let e = Estate::new("review1801-unknown-boundary-report");
+    let uuid = "ssh://dg-test/b7f5ca11";
+    let loc = seed_remote_location(&e, uuid, scan);
+    seed_scan_root(&e, loc, "indexed");
+    seed_file(
+        &e,
+        loc,
+        "indexed/shared.bin",
+        1,
+        0,
+        ino,
+        Some(FakeHost::digest("md5sum", b"f")),
+    );
+    write(&e.loc("lv").join("shared.bin"), b"f");
+    e.add("lv");
+
+    let outcome = scan_unless_covered(&e, &trigger, &h);
+    assert!(matches!(
+        outcome,
+        crate::index::RemoteIndexOutcome::Indexed(_)
+    ));
+    let finds_before = h.count(|c| c.first().map(String::as_str) == Some("find"));
+    let second = scan_unless_covered(&e, &trigger, &h);
+    assert!(
+        matches!(
+            second,
+            crate::index::RemoteIndexOutcome::AlreadyCovered { .. }
+        ),
+        "inert unknown rows must not invalidate current coverage forever"
+    );
+    assert_eq!(
+        h.count(|c| c.first().map(String::as_str) == Some("find")),
+        finds_before,
+        "inert unknown rows must not cause an unbounded rescan loop"
+    );
+    let report = e.report(&crate::index_report::IndexReportOptions {
+        min_size: 1,
+        ..Default::default()
+    });
+    let remote_paths: Vec<PathBuf> = report
+        .groups
+        .iter()
+        .flat_map(|g| g.copies.iter())
+        .filter(|c| c.location_uuid == uuid)
+        .map(|c| c.path.clone())
+        .collect();
+    assert!(
+        !remote_paths
+            .iter()
+            .any(|p| p == &PathBuf::from("/indexed/shared.bin")),
+        "an unproved legacy coordinate became a phantom report copy: {remote_paths:?}; report={report:#?}"
+    );
+}
+
+#[test]
+fn scan_generation_provenance_does_not_cross_generations() {
+    let scan = "/storage/remote";
+    let visible = format!("{scan}/visible.bin");
+    let lost = format!("{scan}/blocked/lost.bin");
+    let h = btrfs_boundary_fixture(scan);
+    let visible_ino = h.put(&visible, b"visible", T0);
+    let lost_ino = h.put(&lost, b"lost-evidence", T0 + 1);
+    h.remove(&lost);
+    h.put(&format!("{scan}/trigger.bin"), b"trigger", T0 + 2);
+
+    let e = Estate::new("remote-generation-provenance");
+    let uuid = "ssh://dg-test/b7f5ca11";
+    let loc = seed_remote_location(&e, uuid, "/");
+    seed_scan_root(&e, loc, "");
+    seed_file(
+        &e,
+        loc,
+        "visible.bin",
+        7,
+        0,
+        visible_ino,
+        Some(vec![7u8; 16]),
+    );
+    seed_file(
+        &e,
+        loc,
+        "blocked/lost.bin",
+        13,
+        0,
+        lost_ino,
+        Some(vec![8u8; 16]),
+    );
+    // The exact legacy row and the missing row must not merely share a scan
+    // root. Provenance may cross rows of one scan generation, never different
+    // generations.
+    e.idx
+        .conn
+        .execute(
+            "UPDATE files SET seen = 2 WHERE location_id = ?1 AND path = 'blocked/lost.bin'",
+            [loc],
+        )
+        .unwrap();
+
+    let outcome = scan_unless_covered(&e, scan, &h);
+    assert!(matches!(
+        outcome,
+        crate::index::RemoteIndexOutcome::Indexed(_)
+    ));
+    let paths = seed_file_paths(&e, loc);
+    assert!(
+        paths.contains(&"storage/remote/visible.bin".to_string()),
+        "the exact legacy row must be repaired: {paths:?}"
+    );
+    assert!(
+        !paths.contains(&"storage/remote/blocked/lost.bin".to_string())
+            && !paths.contains(&"blocked/lost.bin".to_string()),
+        "a different scan generation is not provenance for the missing row: {paths:?}"
+    );
 }
