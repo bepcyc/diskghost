@@ -3603,6 +3603,7 @@ impl RemoteExec for LocalAgent {
 struct UuidControlledAgent {
     inner: LocalAgent,
     missing_uuid: std::sync::atomic::AtomicBool,
+    dev: std::sync::atomic::AtomicI64,
 }
 
 #[cfg(unix)]
@@ -3614,11 +3615,13 @@ impl UuidControlledAgent {
         Self {
             inner: LocalAgent::new(),
             missing_uuid: std::sync::atomic::AtomicBool::new(false),
+            dev: std::sync::atomic::AtomicI64::new(42),
         }
     }
 
     fn rewrite(&self, out: &mut ExecOut) {
         let missing = self.missing_uuid.load(AtomicOrdering::SeqCst);
+        let dev = self.dev.load(AtomicOrdering::SeqCst);
         let text = String::from_utf8(std::mem::take(&mut out.stdout)).expect("agent JSON UTF-8");
         let mut rewritten = Vec::new();
         for line in text.lines().filter(|l| !l.is_empty()) {
@@ -3627,6 +3630,7 @@ impl UuidControlledAgent {
                 fs["inode_space"] = serde_json::json!(Self::TREE);
             }
             if let Some(f) = v.get_mut("f") {
+                f["d"] = serde_json::json!(dev);
                 f["sv"] = serde_json::json!(Self::TREE);
                 f["su"] = if missing {
                     serde_json::Value::Null
@@ -3958,6 +3962,133 @@ fn positive_tree_without_uuid_invalidates_possible_hardlink_aliases() {
             Some(UuidControlledAgent::UUID.to_string())
         ),
         "UUID-less positive evidence must withdraw or rehash but never rewrite a possible alias: {alias:?}"
+    );
+
+    let report = e.report(&crate::index_report::IndexReportOptions {
+        min_size: 1,
+        ..Default::default()
+    });
+    let local_copy = e.loc("lv").join("copy.bin");
+    let local_copy = local_copy.to_str().unwrap();
+    assert!(
+        !report.groups.iter().any(|g| g
+            .copies
+            .iter()
+            .any(|c| c.path.as_path() == std::path::Path::new(local_copy))),
+        "stale alias evidence became a confirmed duplicate with the local copy: {report:#?}"
+    );
+}
+
+#[test]
+#[cfg(unix)]
+fn positive_tree_without_uuid_invalidates_same_tree_aliases_across_dev_generations() {
+    if !local_target_ok() {
+        return;
+    }
+    let e = Estate::new("agent-positive-tree-missing-uuid-dev-generations");
+    let root = e.loc("r");
+    let a = root.join("a/x.bin");
+    let b = root.join("b/y.bin");
+    write(&a, b"aaaa");
+    std::fs::create_dir_all(b.parent().unwrap()).unwrap();
+    std::fs::hard_link(&a, &b).unwrap();
+    write(&e.loc("lv").join("copy.bin"), b"aaaa");
+    e.add("lv");
+
+    let x = UuidControlledAgent::new();
+    let a_url = format!("ssh://local/{}", root.join("a").display());
+    let b_url = format!("ssh://local/{}", root.join("b").display());
+    let first = e
+        .add_remote_via(&a_url, &x, AgentMode::Auto, Some(&test_bin()))
+        .unwrap();
+    assert_eq!(first.transport.as_deref(), Some("agent"));
+    assert_eq!((first.new, first.hashed), (1, Some(1)), "{first:?}");
+
+    x.dev.store(43, AtomicOrdering::SeqCst);
+    let second = e
+        .add_remote_via(&b_url, &x, AgentMode::Auto, Some(&test_bin()))
+        .unwrap();
+    assert_eq!(second.transport.as_deref(), Some("agent"));
+    assert_eq!((second.new, second.hashed), (1, Some(1)), "{second:?}");
+
+    let before: (i64, i64, i64) = e
+        .idx
+        .conn
+        .query_row(
+            "SELECT mtime_ns, dev, ino FROM files WHERE path LIKE '%/b/y.bin'",
+            [],
+            |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
+        )
+        .unwrap();
+    assert_eq!(before.1, 43, "test setup lost the second device generation");
+
+    std::fs::write(&a, b"bbbb").unwrap();
+    x.dev.store(44, AtomicOrdering::SeqCst);
+    x.missing_uuid.store(true, AtomicOrdering::SeqCst);
+    let third = e
+        .add_remote_via(&a_url, &x, AgentMode::Auto, Some(&test_bin()))
+        .unwrap();
+    assert_eq!(third.transport.as_deref(), Some("agent"));
+    assert_eq!(
+        (third.changed, third.unchanged, third.hashed),
+        (1, 0, Some(2)),
+        "the scanned alias and the possible hardlink alias must both be rehashed: {third:?}"
+    );
+
+    let scanned: (Option<Vec<u8>>, bool, i64, i64, Option<String>) = e
+        .idx
+        .conn
+        .query_row(
+            "SELECT full, evidence_invalidated, dev, subvol, subvol_uuid \
+             FROM files WHERE path LIKE '%/a/x.bin'",
+            [],
+            |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?)),
+        )
+        .unwrap();
+    assert_eq!(
+        scanned,
+        (
+            Some(blake3::hash(b"bbbb").as_bytes().to_vec()),
+            false,
+            44,
+            UuidControlledAgent::TREE,
+            None
+        ),
+        "the scanned UUID-less row must rehash its own changed bytes: {scanned:?}"
+    );
+
+    let alias: (Option<Vec<u8>>, bool, i64, i64, i64, i64, Option<String>) = e
+        .idx
+        .conn
+        .query_row(
+            "SELECT full, evidence_invalidated, mtime_ns, dev, ino, subvol, subvol_uuid \
+             FROM files WHERE path LIKE '%/b/y.bin'",
+            [],
+            |r| {
+                Ok((
+                    r.get(0)?,
+                    r.get(1)?,
+                    r.get(2)?,
+                    r.get(3)?,
+                    r.get(4)?,
+                    r.get(5)?,
+                    r.get(6)?,
+                ))
+            },
+        )
+        .unwrap();
+    assert_eq!(
+        alias,
+        (
+            Some(blake3::hash(b"bbbb").as_bytes().to_vec()),
+            false,
+            before.0,
+            43,
+            before.2,
+            UuidControlledAgent::TREE,
+            Some(UuidControlledAgent::UUID.to_string())
+        ),
+        "volatile st_dev must not preserve stale proof on a possible same-tree alias: {alias:?}"
     );
 
     let report = e.report(&crate::index_report::IndexReportOptions {

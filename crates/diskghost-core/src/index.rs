@@ -2163,8 +2163,9 @@ fn scan_opened_remote(
             .prepare_cached(
                 "UPDATE files SET sample = NULL, full = NULL, md5 = NULL, sha1 = NULL, \
                  algo = 'blake3', evidence_invalidated = 1 \
-                 WHERE location_id = ?1 AND dev = ?2 AND ino = ?3 AND ino <> 0 AND coordinate_version <> 0 \
-                 AND (?4 = 0 OR subvol = 0 OR subvol_uuid IS NULL)",
+                 WHERE location_id = ?1 AND ino = ?2 AND ino <> 0 AND coordinate_version <> 0 \
+                 AND (?3 <= 0 OR subvol <= 0 OR subvol_uuid IS NULL OR subvol = ?3 \
+                 OR length(subvol_uuid) <> 32 OR subvol_uuid GLOB '*[^0-9a-fA-F]*')",
             )
             .map_err(db_err)?;
         let mut touch_links = tx
@@ -2321,22 +2322,15 @@ fn scan_opened_remote(
                     .map_err(db_err)?;
             }
         }
-        // Invalidation is the failure-closed direction: when the namespace
-        // is unknown (`inode_space = 0`) a coordinate collision may be a
-        // hardlink alias whose bytes changed with this inode, so its old
-        // digest is no longer usable evidence. Positive tree ids propagate
-        // only inside the same tree; -1 is filesystem-wide.
+        // Invalidation is the failure-closed direction: a coordinate that may
+        // be a hardlink alias of the changed inode cannot keep its old digest.
+        // Anonymous st_dev is volatile across scans and therefore never bounds
+        // this conservative withdrawal. A positive btrfs tree narrows it only
+        // by excluding rows whose valid tree+UUID evidence proves a different
+        // namespace; missing or malformed UUID evidence is never proof for
+        // rewriting, but it is still enough reason to withdraw and rehash.
         for (size, mtime, dev, ino, key_dev, key_ino, inode_space, inode_uuid) in invalidated_links
         {
-            // A positive tree id without its UUID is not exact namespace
-            // evidence. It must fail closed like an unknown namespace for
-            // invalidation: a possible hardlink alias loses its old digest,
-            // but is never rewritten into the scanned inode's coordinates.
-            let invalidation_space = if inode_space > 0 && inode_uuid.is_none() {
-                0
-            } else {
-                inode_space
-            };
             for link_loc in &link_locations {
                 if inode_space == -1 {
                     reset_links
@@ -2374,12 +2368,11 @@ fn scan_opened_remote(
                     // Ambiguity is not hardlink proof. Withdraw the digest,
                     // but leave the row's own coordinates and namespace
                     // evidence untouched rather than rewriting an independent
-                    // file into the scanned inode. For a positive scanned
-                    // tree this reaches only rows whose own namespace is
-                    // still unknown; for an unknown scanned row it reaches
-                    // every colliding row.
+                    // file into the scanned inode. The same-inode/same-tree
+                    // match is only a reason to rehash, never proof for
+                    // coordinate rewriting.
                     invalidate_links
-                        .execute(params![link_loc, key_dev, key_ino, invalidation_space])
+                        .execute(params![link_loc, key_ino, inode_space])
                         .map_err(db_err)?;
                 }
             }
