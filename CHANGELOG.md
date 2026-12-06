@@ -4,6 +4,17 @@ User-visible changes, schema migrations, upgrade impact, and verification
 evidence for each release. Keep entries concise and write them in the same
 change set as the code they describe.
 
+## [Unreleased]
+
+### Process
+
+- Changelog contemporaneity is enforced commit by commit: every non-merge
+  commit after the newest release tag must either add a release heading,
+  section heading, or bullet to this file in the same commit, or carry the
+  exact trailer `Changelog: not-user-visible`. Release-time presence checks
+  remain, but they are no longer the only guard against reconstructing notes
+  after the fact.
+
 ## [0.15.16] - 2026-12-06
 
 ### Fixed
@@ -60,10 +71,21 @@ change set as the code they describe.
   operations instead of relying on wall-clock impressions.
 - Payload validation at `32268dfb64165ab0e3dfc14af7398b8b86bf8223` passed
   workspace Rust tests (6 CLI unit, 43 CLI integration, 19 MCP, 1 MCP
-  end-to-end, 429 core passed and 2 ignored), 21 GUI Rust tests, 59 GUI JS
+  end-to-end, 426 core passed and 2 ignored), 21 GUI Rust tests, 59 GUI JS
   tests, clippy `-D warnings`, formatting checks, bench compilation and
-  release build with no compiler warnings. Release validation for v0.15.16
-  is recorded in diskghost-src#1810.
+  release build with no compiler warnings. Final release validation at
+  `7f0d1633f619d2d43a829bbb3a445e09a8638579` passed the same suites with
+  429 core passed and 2 ignored. Release validation for v0.15.16 is
+  recorded in diskghost-src#1810.
+
+## [0.15.15] - 2026-12-06 (withdrawn)
+
+### Release status
+
+- The public `v0.15.15` tag was pushed, but its release workflow failed in
+  tests before assets were built or published. The tag was not rewritten;
+  it is unpublished, withdrawn, and superseded by v0.15.16. Do not install
+  or retag it.
 
 ## [0.15.14] - 2026-12-01
 

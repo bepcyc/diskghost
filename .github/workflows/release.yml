@@ -21,6 +21,9 @@ jobs:
       - uses: actions/checkout@v5
         with:
           fetch-depth: 0
+      - name: Changelog and contemporaneity gate
+        shell: bash
+        run: ./scripts/check-release.sh "${GITHUB_REF_NAME}"
       - name: Tag matches every declared version
         shell: bash
         run: |

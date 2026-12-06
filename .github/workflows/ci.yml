@@ -9,6 +9,19 @@ permissions:
   contents: read
 
 jobs:
+  changelog:
+    name: changelog contemporaneity
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    steps:
+      - uses: actions/checkout@v5
+        with:
+          fetch-depth: 0
+      - name: Check commit-level changelog discipline
+        run: |
+          ./scripts/check-changelog-contemporaneity.sh --selftest
+          ./scripts/check-changelog-contemporaneity.sh
+
   workspace:
     name: core+cli • ${{ matrix.os }}
     runs-on: ${{ matrix.os }}

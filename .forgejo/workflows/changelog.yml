@@ -1,0 +1,25 @@
+name: changelog-discipline
+
+on:
+  push:
+    branches: [main]
+
+jobs:
+  contemporaneity:
+    name: commit-level changelog evidence
+    runs-on: docker
+    timeout-minutes: 10
+    steps:
+      - name: Fetch the pushed commit and release tags
+        run: |
+          git clone -q http://homeassistant:3000/${GITHUB_REPOSITORY}.git src
+          cd src
+          git checkout -q "${GITHUB_SHA}"
+          git fetch -q --tags origin
+          git log -1 --format='%h %s'
+
+      - name: Check commit-level changelog discipline
+        run: |
+          cd src
+          ./scripts/check-changelog-contemporaneity.sh --selftest
+          ./scripts/check-changelog-contemporaneity.sh
