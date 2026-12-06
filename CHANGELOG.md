@@ -4,6 +4,67 @@ User-visible changes, schema migrations, upgrade impact, and verification
 evidence for each release. Keep entries concise and write them in the same
 change set as the code they describe.
 
+## [0.15.15] - 2026-12-06
+
+### Fixed
+
+- Duplicate search in the GUI and MCP now uses the persistent index across
+  every indexed location (`*`): local, SSH and ADB copies are grouped as
+  first-class evidence. Remote copies are shown with their host and proof
+  algorithm and are never mutation targets.
+- CLI positional duplicate search accepts SSH/ADB targets, resolves remote
+  coverage before comparison, honors remote filesystem boundaries, and keeps
+  bind mounts, exposed subtrees and mount namespaces byte-exact and separate.
+- Remote scan and mount identity evidence is exact and conservative across
+  shell and agent tiers. Coarse whole-second shell metadata, unpadded toybox
+  timestamps and unproven btrfs/device namespaces no longer count as exact
+  scan evidence; availability is probed through the real scan transport.
+- Legacy pre-mountinfo remote rows carry coordinate provenance and are
+  repaired or rebased only when live filesystem evidence proves the boundary.
+  Rows that cannot be proven stay inert historical evidence, and interrupted
+  scans no longer poison remote mount namespaces.
+- Remote hardlink digest evidence is reconciled across btrfs subvolumes,
+  device generations and conflicting aliases. Ambiguous or contradicted
+  aliases withdraw stale digest evidence instead of silently keeping it, while
+  the withdrawn state remains explicit as `evidence_invalidated`.
+- Cross-hash duplicate reports describe remote evidence honestly: local
+  compatibility MD5/SHA-1 digests are persisted when needed, and the GUI no
+  longer presents every group as proven by BLAKE3 when a remote copy was
+  proven by MD5 or SHA-1.
+- The release CLI/agent uses the stable Linux `statx` syscall ABI directly
+  for mount-id evidence instead of depending on libc's version-gated wrapper.
+  The static musl release build compiles again, and regression tests pin the
+  kernel layout plus mountinfo agreement.
+
+### Schema and upgrade impact
+
+- The index migrates in place from schema v9 to v14. v10 adds local MD5/SHA-1
+  compatibility digest columns; v11 adds remote coordinate provenance; v12
+  adds explicit invalidated-evidence state; v13 adds inode-namespace
+  (`subvol`, `subvol_uuid`) evidence; v14 adds partial indexes for reverse
+  inode lookup and legacy unknown-coordinate rows.
+- Existing digest bytes and file rows are preserved. Invalidation clears or
+  marks only digest evidence that must be proven again; it does not rewrite a
+  row's path or coordinates. Remote rows whose inode namespace cannot be
+  proven fail closed instead of merging unrelated files.
+- The v14 indexes are bounded schema metadata rather than per-scan growth.
+  In a compacted 200k-row synthetic fixture they added 4,726,784 bytes
+  (23.63392 bytes/row), almost entirely `files_location_ino`; repeated
+  unchanged scans did not grow the index.
+
+### Verification
+
+- Regression coverage includes live-shaped CLI/MCP fixtures with local, SSH
+  and ADB copies, remote bind/subvolume/device-reuse matrices, legacy
+  coordinate repair probes, and large-location scans that count SQLite VM
+  operations instead of relying on wall-clock impressions.
+- Payload validation at `32268dfb64165ab0e3dfc14af7398b8b86bf8223` passed
+  workspace Rust tests (6 CLI unit, 43 CLI integration, 19 MCP, 1 MCP
+  end-to-end, 428 core passed and 2 ignored), 21 GUI Rust tests, 59 GUI JS
+  tests, clippy `-D warnings`, formatting checks, bench compilation and
+  release build with no compiler warnings. Release validation for v0.15.15
+  is recorded in diskghost-src#1810.
+
 ## [0.15.14] - 2026-12-01
 
 ### Fixed
