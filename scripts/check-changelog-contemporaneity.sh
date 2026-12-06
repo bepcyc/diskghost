@@ -69,7 +69,17 @@ selftest() {
         return 1
     }
 
-    echo whitespace >> CHANGELOG.md
+    echo bad > bad.txt
+    git add bad.txt
+    git commit -q -m 'fix: malformed exemption trailer' -m 'Changelog: not-user-visible extra'
+    set +e
+    ./scripts/check-changelog-contemporaneity.sh v0.1.0 >"$tmp/badtrailer.out" 2>&1
+    rc=$?
+    set -e
+    [ "$rc" -ne 0 ] || { echo 'selftest FAIL: malformed exemption trailer passed' >&2; return 1; }
+    git reset -q --hard HEAD~1
+
+    printf '\n' >> CHANGELOG.md
     git add CHANGELOG.md
     git commit -q -m 'docs: whitespace-only changelog edit'
     set +e
@@ -98,7 +108,7 @@ selftest() {
     echo 'changelog contemporaneity selftest PASS'
 }
 
-require_trailer_re='^Changelog: not-user-visible( .*)?$'
+require_trailer_re='^Changelog: not-user-visible$'
 
 check_repo() {
     local base=$1 commit subject touched meaningful trailer failures=0 count=0
