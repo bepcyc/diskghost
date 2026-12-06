@@ -342,7 +342,7 @@ dependencies = [
 
 [[package]]
 name = "diskghost-cli"
-version = "0.15.16"
+version = "0.15.17"
 dependencies = [
  "clap",
  "diskghost-core",
@@ -353,7 +353,7 @@ dependencies = [
 
 [[package]]
 name = "diskghost-core"
-version = "0.15.16"
+version = "0.15.17"
 dependencies = [
  "blake3",
  "criterion",

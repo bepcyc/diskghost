@@ -6,6 +6,8 @@ change set as the code they describe.
 
 ## [Unreleased]
 
+## [0.15.17] - 2026-12-06
+
 ### Fixed
 
 - Scan all now queues every indexed location root, local and remote, instead
