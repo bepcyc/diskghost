@@ -146,6 +146,34 @@ def preimage_normalized_lines(commit: str) -> set[str]:
     return lines
 
 
+def preimage_release_versions(commit: str) -> set[str]:
+    versions: set[str] = set()
+    for parent in commit_parents(commit):
+        shown = git(["show", f"{parent}:{CHANGELOG}"], check=False)
+        if shown.returncode == 0:
+            versions.update(title for _, title in heading_sections(shown.stdout.splitlines()))
+    return versions
+
+
+def preimage_unreleased_normalized_lines(commit: str) -> set[str]:
+    """Normalized lines that were inside a parent's canonical Unreleased range."""
+    lines_out: set[str] = set()
+    for parent in commit_parents(commit):
+        shown = git(["show", f"{parent}:{CHANGELOG}"], check=False)
+        if shown.returncode != 0:
+            continue
+        lines = shown.stdout.splitlines()
+        headings = heading_sections(lines)
+        positions = [idx for idx, (_, title) in enumerate(headings) if title == "Unreleased"]
+        if len(positions) != 1 or positions[0] != 0:
+            continue
+        idx = positions[0]
+        start = headings[idx][0]
+        end = headings[idx + 1][0] if idx + 1 < len(headings) else len(lines) + 1
+        lines_out.update(normalized_line(line) for line in lines[start:end - 1] if line.strip())
+    return lines_out
+
+
 def bullet_content_line(lines: list[str], line_no: int) -> bool:
     """True when a postimage line is a substantive bullet or continuation."""
     if line_no < 1 or line_no > len(lines):
@@ -220,9 +248,14 @@ def meaningful_changelog_evidence(commit: str, diff: str) -> bool:
         # resulting postimage section is coherent; an empty or misplaced heading
         # is not. The content need not be textually added by this patch because
         # moving a section heading is represented only as the heading addition.
+        if title in preimage_release_versions(commit):
+            continue
+        parent_unreleased = preimage_unreleased_normalized_lines(commit)
         section_valid = False
         in_subsection = False
         subsection_has_bullet = False
+        saw_bullet = False
+        all_bullets_valid = True
         for post_line in postimage[heading_line:]:
             if release_heading(post_line) is not None:
                 break
@@ -234,7 +267,11 @@ def meaningful_changelog_evidence(commit: str, diff: str) -> bool:
                 subsection_has_bullet = False
             elif in_subsection and nonempty_bullet(post_line):
                 subsection_has_bullet = True
-        if section_valid or (in_subsection and subsection_has_bullet):
+                saw_bullet = True
+                normalized = normalized_line(post_line)
+                if normalized in existing and normalized not in parent_unreleased:
+                    all_bullets_valid = False
+        if (section_valid or (in_subsection and subsection_has_bullet)) and saw_bullet and all_bullets_valid:
             return True
     return False
 

@@ -476,7 +476,78 @@ PYBOTTOM
     set -e
     [ "$rc" -ne 0 ] || { echo 'selftest FAIL: bottom Unreleased passed' >&2; return 1; }
 
-    # 22. Without any release tag the base is ambiguous and must fail closed.
+    # 22. Release preparation may reuse bullets that were already documented in
+    # Unreleased, but it may not copy or move bullets out of an old release.
+    setup_repo "$tmp/copiedreleasebullet"
+    python3 - <<'PYCOPY'
+from pathlib import Path
+Path("CHANGELOG.md").write_text("""# Changelog
+
+## [Unreleased]
+
+## [0.2.0] - 2026-02-02
+
+### Fixed
+
+- Existing release bullet.
+
+## [0.1.0] - 2026-01-01
+
+### Fixed
+
+- Existing release bullet.
+""")
+PYCOPY
+    echo code > code.txt
+    git add CHANGELOG.md code.txt
+    git commit -q -m 'fix: copied old release bullet abuse'
+    set +e
+    ./scripts/check-changelog-contemporaneity.sh v0.1.0 >"$tmp/copiedreleasebullet.out" 2>&1
+    rc=$?
+    set -e
+    [ "$rc" -ne 0 ] || { echo 'selftest FAIL: copied old release bullet passed' >&2; cat "$tmp/copiedreleasebullet.out" >&2; return 1; }
+
+    setup_repo "$tmp/movedreleasebullet"
+    python3 - <<'PYMOVE'
+from pathlib import Path
+Path("CHANGELOG.md").write_text("""# Changelog
+
+## [Unreleased]
+
+## [0.2.0] - 2026-02-02
+
+### Fixed
+
+- Existing release bullet.
+
+## [0.1.0] - 2026-01-01
+
+### Fixed
+""")
+PYMOVE
+    echo code > code.txt
+    git add CHANGELOG.md code.txt
+    git commit -q -m 'fix: moved old release bullet abuse'
+    set +e
+    ./scripts/check-changelog-contemporaneity.sh v0.1.0 >"$tmp/movedreleasebullet.out" 2>&1
+    rc=$?
+    set -e
+    [ "$rc" -ne 0 ] || { echo 'selftest FAIL: moved old release bullet passed' >&2; cat "$tmp/movedreleasebullet.out" >&2; return 1; }
+
+    # 23. Retitling or re-dating an existing release heading is changelog
+    # churn, not a new release section.
+    setup_repo "$tmp/retitledrelease"
+    sed -i 's/^## \[0\.1\.0\] - 2026-01-01$/## [0.1.0] - 2026-02-02/' CHANGELOG.md
+    echo code > code.txt
+    git add CHANGELOG.md code.txt
+    git commit -q -m 'fix: retitled release abuse'
+    set +e
+    ./scripts/check-changelog-contemporaneity.sh v0.1.0 >"$tmp/retitledrelease.out" 2>&1
+    rc=$?
+    set -e
+    [ "$rc" -ne 0 ] || { echo 'selftest FAIL: retitled release passed' >&2; cat "$tmp/retitledrelease.out" >&2; return 1; }
+
+    # 24. Without any release tag the base is ambiguous and must fail closed.
     mkdir "$tmp/notag"
     copy_gate "$tmp/notag"
     cd "$tmp/notag"

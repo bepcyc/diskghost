@@ -22,7 +22,10 @@ change set as the code they describe.
   bullets, whole-file rewrite churn, diff lines beginning with `+++`, reused
   existing bullets, and a misplaced bottom `Unreleased` section no longer count
   as fresh evidence; release publication also requires substantive bullet text.
-  Clean two-parent
+  A newly added release heading must name a version absent from the parent and
+  may reuse only bullets already documented under `Unreleased` or written in
+  that same release-preparation commit, never bullets copied, moved, or retitled
+  from an old release. Clean two-parent
   merges carry no extra content and remain exempt because the merged commits
   are checked individually.
 
