@@ -314,27 +314,72 @@ fn mount_info(path: &Path) -> Option<(PathBuf, Option<String>)> {
 }
 
 #[cfg(target_os = "linux")]
+#[repr(C)]
+struct KernelStatxTimestamp {
+    _tv_sec: i64,
+    _tv_nsec: u32,
+    _pad: [i32; 1],
+}
+
+#[cfg(target_os = "linux")]
+#[repr(C)]
+struct KernelStatx {
+    stx_mask: u32,
+    _stx_blksize: u32,
+    _stx_attributes: u64,
+    _stx_nlink: u32,
+    _stx_uid: u32,
+    _stx_gid: u32,
+    _stx_mode: u16,
+    _pad1: [u16; 1],
+    _stx_ino: u64,
+    _stx_size: u64,
+    _stx_blocks: u64,
+    _stx_attributes_mask: u64,
+    _stx_atime: KernelStatxTimestamp,
+    _stx_btime: KernelStatxTimestamp,
+    _stx_ctime: KernelStatxTimestamp,
+    _stx_mtime: KernelStatxTimestamp,
+    _stx_rdev_major: u32,
+    _stx_rdev_minor: u32,
+    _stx_dev_major: u32,
+    _stx_dev_minor: u32,
+    stx_mnt_id: u64,
+    _stx_dio_mem_align: u32,
+    _stx_dio_offset_align: u32,
+    _pad3: [u64; 12],
+}
+
+#[cfg(target_os = "linux")]
+const KERNEL_STATX_BASIC_STATS: u32 = 0x07ff;
+#[cfg(target_os = "linux")]
+const KERNEL_STATX_MNT_ID: u32 = 0x1000;
+
+#[cfg(target_os = "linux")]
 fn mount_id(path: &Path) -> Option<u64> {
     use std::os::unix::ffi::OsStrExt;
     let c = std::ffi::CString::new(path.as_os_str().as_bytes()).ok()?;
-    let mut buf = std::mem::MaybeUninit::<libc::statx>::uninit();
-    // SAFETY: `c` is a valid NUL-terminated path; `buf` is written by the
-    // kernel on success and only read then.
+    let mut buf = std::mem::MaybeUninit::<KernelStatx>::zeroed();
+    let mask = KERNEL_STATX_BASIC_STATS | KERNEL_STATX_MNT_ID;
+    // SAFETY: `c` is a valid NUL-terminated path and `buf` is a valid
+    // statx-sized output buffer for the kernel syscall.
     let rc = unsafe {
-        libc::statx(
+        libc::syscall(
+            libc::SYS_statx,
             libc::AT_FDCWD,
             c.as_ptr(),
             0,
-            libc::STATX_BASIC_STATS | libc::STATX_MNT_ID,
+            mask,
             buf.as_mut_ptr(),
         )
     };
     if rc != 0 {
         return None;
     }
-    // SAFETY: the kernel initialized the plain-old-data statx buffer on rc 0.
+    // SAFETY: the buffer was zero-initialised before the syscall, and every
+    // field of KernelStatx is plain old data.
     let stx = unsafe { buf.assume_init() };
-    (stx.stx_mask & libc::STATX_MNT_ID != 0 && stx.stx_mnt_id != 0).then_some(stx.stx_mnt_id)
+    (stx.stx_mask & KERNEL_STATX_MNT_ID != 0 && stx.stx_mnt_id != 0).then_some(stx.stx_mnt_id)
 }
 
 #[cfg(all(unix, not(target_os = "linux")))]
@@ -508,5 +553,28 @@ fn failure(msg: &str) -> Hashed {
         full: None,
         sample: None,
         err: Some(msg.to_string()),
+    }
+}
+
+#[cfg(all(test, target_os = "linux"))]
+mod tests {
+    use super::*;
+    use std::mem::{offset_of, size_of};
+
+    #[test]
+    fn kernel_statx_layout_matches_the_linux_uapi() {
+        assert_eq!(size_of::<KernelStatxTimestamp>(), 16);
+        assert_eq!(size_of::<KernelStatx>(), 256);
+        assert_eq!(offset_of!(KernelStatx, stx_mask), 0x00);
+        assert_eq!(offset_of!(KernelStatx, stx_mnt_id), 0x90);
+    }
+
+    #[test]
+    fn statx_mount_id_matches_mountinfo_when_the_kernel_reports_one() {
+        let Some(id) = mount_id(Path::new("/proc")) else {
+            return;
+        };
+        let info = std::fs::read("/proc/self/mountinfo").unwrap();
+        assert!(crate::mountinfo::by_id(&info, id).is_some());
     }
 }
