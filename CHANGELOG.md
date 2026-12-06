@@ -6,6 +6,15 @@ change set as the code they describe.
 
 ## [Unreleased]
 
+### Fixed
+
+- Scan all now queues every indexed location root, local and remote, instead
+  of only drive rows or the first root of a multi-root remote location. Exact
+  duplicate targets are started once through the shared-index scan path.
+- The main duplicate button no longer inherits the active scan's folder when
+  the path field is empty: it starts the indexed all-locations report instead
+  of silently indexing `/` or another broad active scan root first.
+
 ### Process
 
 - Changelog contemporaneity is enforced commit by commit: every non-merge

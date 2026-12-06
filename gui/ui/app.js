@@ -556,7 +556,7 @@ function renderDrives() {
   bv.title = t(settings.drive_view === "tree" ? "viewFlat" : "viewTree");
   bv.setAttribute("aria-label", bv.title);
   bv.setAttribute("aria-pressed", String(settings.drive_view === "tree"));
-  $("btn-scan-all").disabled = drives.length === 0;
+  $("btn-scan-all").disabled = scanAllTargets(drives, locations).length === 0;
 }
 
 // A finished remote scan is remembered as a drive row, deduped by
@@ -2341,11 +2341,13 @@ async function browse() {
 }
 
 $("pathform").addEventListener("submit", (e) => { e.preventDefault(); enqueue("scan", $("path").value); });
-$("btn-dupes").addEventListener("click", () => startDupes($("path").value.trim() || active()?.path || ""));
+$("btn-dupes").addEventListener("click", () => startDupes($("path").value.trim()));
 $("btn-browse").addEventListener("click", browse);
 $("btn-settings").addEventListener("click", () => openSettings());
 $("btn-excludes").addEventListener("click", () => openSettings(true));
-$("btn-scan-all").addEventListener("click", () => drives.forEach((d, i) => enqueue(d.indexed ? "index" : "scan", d.path, { select: i === 0, refresh: true })));
+$("btn-scan-all").addEventListener("click", () => {
+  scanAllTargets(drives, locations).forEach((target, i) => enqueue(target.kind, target.path, { select: i === 0, refresh: true }));
+});
 $("btn-drives-refresh").addEventListener("click", loadDrives);
 $("btn-drive-view").addEventListener("click", () => {
   settings.drive_view = settings.drive_view === "tree" ? "flat" : "tree";

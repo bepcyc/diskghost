@@ -443,6 +443,36 @@
     return { ...remoteDrive({ url: `${l.host}/${root}` }), indexed: true };
   }
 
+  // Targets started by one Scan-all click. Drives keep their ordinary scan
+  // unless the row already belongs to the index; every registered location
+  // root is then added as an index scan, local and remote alike. Exact target
+  // duplicates start once, and the indexed form wins over an ad-hoc scan.
+  function scanAllTargets(drives, locations) {
+    const out = [];
+    const at = new Map();
+    const add = (kind, path) => {
+      path = String(path || "");
+      if (!path) return;
+      const existing = at.get(path);
+      if (existing !== undefined) {
+        if (kind === "index") out[existing].kind = "index";
+        return;
+      }
+      at.set(path, out.length);
+      out.push({ kind, path });
+    };
+    for (const d of drives || []) add(d && d.indexed ? "index" : "scan", d && d.path);
+    for (const l of locations || []) {
+      const remote = /^(ssh|adb):\/\//.test(String((l && l.host) || ""));
+      const roots = l && l.roots && l.roots.length ? l.roots : [l && l.root];
+      for (const root of roots) {
+        if (root == null || root === "") continue;
+        add("index", remote ? `${l.host}/${root}` : String(root));
+      }
+    }
+    return out;
+  }
+
   function indexedRemoteUrls(locations) {
     const urls = new Set();
     for (const l of locations) {
@@ -826,7 +856,7 @@
     partialCauses, dupesOutcome, latestOnly, clampInt, reclaimPlan,
     human, humanDelta, unmeasured, sizeText, countText, fmtMs, baseName, fmtDate, crumbs, squarify, deltaTint, changesByPath,
     pct, EXCLUDE_PRESETS, DEFAULT_SETTINGS, mergeSettings, activeExcludes, categoryOf,
-    categorize, bucketLabel, jobsToStart, driveKey, driveMedia, groupDrives, remoteDrive, locationRemoteDrive, indexedRemoteUrls, driveLines, mapItems, parentPath, isUnder, SETTINGS_VERSION,
+    categorize, bucketLabel, jobsToStart, driveKey, driveMedia, groupDrives, remoteDrive, locationRemoteDrive, scanAllTargets, indexedRemoteUrls, driveLines, mapItems, parentPath, isUnder, SETTINGS_VERSION,
     diskOf, deviceKey, volumeName, deviceTree,
     locationTarget, locationForPath, dupCopyActionable, indexJobView,
     estimateScan, exceedsUsed, COMPRESS_FS,

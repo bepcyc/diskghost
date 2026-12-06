@@ -750,6 +750,57 @@ test("remote and folder duplicate entry points use the shared indexed search", (
   assert.match(src, /invoke\("find_dupes", \{ job: j\.id, mb: j\.mb, limit: DUP_RENDER_CAP, offset: 0 \}\)/);
 });
 
+test("the main duplicate button never inherits the active scan root", () => {
+  const src = require("node:fs").readFileSync(require("node:path").join(__dirname, "app.js"), "utf8");
+  const line = src.split("\n").find((l) => l.includes('$("btn-dupes")'));
+  assert.equal(line && line.trim(), '$("btn-dupes").addEventListener("click", () => startDupes($("path").value.trim()));');
+  assert.equal(line.includes("active()?.path"), false);
+
+  const { runInNewContext } = require("node:vm");
+  const clicks = new Map();
+  const elements = new Map();
+  const enqueued = [];
+  const element = (id) => {
+    if (!elements.has(id)) {
+      elements.set(id, {
+        value: "",
+        addEventListener(event, callback) {
+          if (event === "click") clicks.set(id, callback);
+        },
+        focus() {},
+        select() {},
+      });
+    }
+    return elements.get(id);
+  };
+  runInNewContext(
+    src + `
+    renderAll = renderQueueInfo = () => {};
+    enqueue = (kind, path) => {
+      enqueued.push(kind + ":" + path);
+      return { kind, root: path, state: "queued" };
+    };
+    jobs.push({ id: 1, kind: "scan", root: "/", path: "/", state: "done" });
+    activeId = 1;
+    `,
+    {
+      ...lib,
+      enqueued,
+      navigator: { userAgent: "Linux" },
+      window: { __TAURI__: { core: { invoke: () => new Promise(() => {}) } }, addEventListener() {} },
+      document: {
+        addEventListener() {},
+        getElementById: element,
+      },
+      setInterval() {},
+    },
+    { filename: "app.js" },
+  );
+  element("path").value = "";
+  clicks.get("btn-dupes")();
+  assert.deepEqual(enqueued, ["dupes:*"], "an empty path starts the all-locations report, never index:/");
+});
+
 test("app.js uses the lib helpers as bare globals", () => {
   const fs = require("fs");
   const src = fs.readFileSync(__dirname + "/app.js", "utf8");
@@ -831,6 +882,25 @@ test("indexJobView maps shared-registry rows to sidebar state", () => {
   assert.equal(lib.indexJobView(null).state, "interrupted");
 });
 
+test("scanAllTargets covers drives and every indexed location root once", () => {
+  const targets = lib.scanAllTargets(
+    [{ path: "/adhoc" }, { path: "/indexed", indexed: true }, { path: "ssh://adroid//first" }],
+    [
+      { uuid: "ssh-1", host: "ssh://adroid", root: "/", roots: ["/first", "/second"] },
+      { uuid: "adb-1", host: "adb://serial", root: "/storage", roots: [] },
+      { uuid: "local-1", host: "local", root: "/", roots: ["/indexed", "/local-only"] },
+    ],
+  );
+  assert.deepEqual(targets, [
+    { kind: "scan", path: "/adhoc" },
+    { kind: "index", path: "/indexed" },
+    { kind: "index", path: "ssh://adroid//first" },
+    { kind: "index", path: "ssh://adroid//second" },
+    { kind: "index", path: "adb://serial//storage" },
+    { kind: "index", path: "/local-only" },
+  ]);
+});
+
 test("Scan all restarts finished scans and keeps active targets deduplicated", () => {
   const { readFileSync } = require("node:fs");
   const { join } = require("node:path");
@@ -845,12 +915,18 @@ test("Scan all restarts finished scans and keeps active targets deduplicated", (
       starts.push(job.kind + ":" + job.root);
     };
     settings.parallel = 1;
-    drives = [{ path: "/adhoc" }, { path: "/indexed", indexed: true }];
+    drives = [{ path: "/adhoc" }, { path: "/indexed", indexed: true }, { path: "ssh://adroid//first" }];
+    locations = [
+      { uuid: "ssh-1", host: "ssh://adroid", root: "/", roots: ["/first", "/second"] },
+      { uuid: "adb-1", host: "adb://serial", root: "/storage", roots: [] },
+      { uuid: "local-1", host: "local", root: "/", roots: ["/indexed", "/local-only"] },
+    ];
     ({
       finishNext() {
         jobs.find((job) => job.state === "running").state = "done";
         pump();
       },
+      finishAll() { while (jobs.some((job) => job.state === "running")) this.finishNext(); },
       singleRowClick() { enqueue("scan", "/adhoc"); },
     });
     `,
@@ -871,18 +947,34 @@ test("Scan all restarts finished scans and keeps active targets deduplicated", (
     },
     { filename: "app.js" },
   );
+  const firstCycle = [
+    "scan:/adhoc",
+    "index:/indexed",
+    "index:ssh://adroid//first",
+    "index:ssh://adroid//second",
+    "index:adb://serial//storage",
+    "index:/local-only",
+  ];
   const scanAll = clicks.get("btn-scan-all");
   scanAll();
-  scanAll(); // One running, one queued.
+  scanAll(); // One running, the rest queued; no target is duplicated.
   assert.deepEqual(starts, ["scan:/adhoc"]);
-  scenario.finishNext();
-  assert.deepEqual(starts, ["scan:/adhoc", "index:/indexed"]);
-  scenario.finishNext();
+  for (const expected of firstCycle.slice(1)) {
+    scenario.finishNext();
+    assert.equal(starts[starts.length - 1], expected);
+  }
+  scenario.finishNext(); // The last started job is complete before the refresh click.
+  assert.deepEqual(starts, firstCycle);
+  assert.equal(starts.filter((s) => s === "index:/indexed").length, 1);
   scenario.singleRowClick();
-  assert.equal(starts.length, 2, "single-row click still selects its completed result");
+  assert.equal(starts.length, firstCycle.length, "single-row click still selects its completed result");
 
   scanAll();
-  assert.deepEqual(starts, ["scan:/adhoc", "index:/indexed", "scan:/adhoc"]);
+  assert.deepEqual(starts, [...firstCycle, "scan:/adhoc"]);
+  for (const expected of firstCycle.slice(1)) {
+    scenario.finishNext();
+    assert.equal(starts[starts.length - 1], expected);
+  }
   scenario.finishNext();
-  assert.deepEqual(starts, ["scan:/adhoc", "index:/indexed", "scan:/adhoc", "index:/indexed"]);
+  assert.deepEqual(starts, [...firstCycle, ...firstCycle]);
 });

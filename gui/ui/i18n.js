@@ -12,7 +12,7 @@
   en: {
     sideLabel: "Drives, scans and duplicate searches", pathLabel: "Folder path", pathKeys: "Ctrl+L focuses this field · Enter scans", placeholder: "Paste a folder path, drop folders anywhere, or use Browse…",
     browse: "Browse…", scan: "Scan", dupes: "Find duplicates", settings: "Settings", refresh: "Refresh",
-    drives: "Drives", scanAll: "Scan all drives", scans: "Scans", clearDone: "Clear finished",
+    drives: "Drives", scanAll: "Scan all", scans: "Scans", clearDone: "Clear finished",
     grpSsd: "SSD", grpHdd: "HDD", grpRemote: "SSH / SFTP", grpOther: "Other", grpNet: "Network",
     viewTree: "Device tree", viewFlat: "Flat list",
     devExpand: "Show this device's volumes", devCollapse: "Hide this device's volumes",
@@ -257,7 +257,7 @@
   de: {
     sideLabel: "Laufwerke, Scans und Duplikatsuchen", pathLabel: "Ordnerpfad", pathKeys: "Strg+L springt hierher · Enter scannt", placeholder: "Ordnerpfad einfügen, Ordner irgendwo hinziehen oder Durchsuchen…",
     browse: "Durchsuchen…", scan: "Scannen", dupes: "Duplikate finden", settings: "Einstellungen", refresh: "Aktualisieren",
-    drives: "Laufwerke", scanAll: "Alle Laufwerke scannen", scans: "Scans", clearDone: "Fertige entfernen",
+    drives: "Laufwerke", scanAll: "Alles scannen", scans: "Scans", clearDone: "Fertige entfernen",
     grpSsd: "SSD", grpHdd: "HDD", grpRemote: "SSH / SFTP", grpOther: "Andere", grpNet: "Netzwerk",
     viewTree: "Gerätebaum", viewFlat: "Flache Liste",
     devExpand: "Volumes dieses Geräts anzeigen", devCollapse: "Volumes dieses Geräts ausblenden",
