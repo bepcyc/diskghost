@@ -18,6 +18,14 @@ jobs:
           git fetch -q --tags origin
           git log -1 --format='%h %s'
 
+      - name: Ensure Python for the changelog gate
+        run: |
+          if ! command -v python3 >/dev/null 2>&1; then
+            apt-get update
+            DEBIAN_FRONTEND=noninteractive apt-get install -y --no-install-recommends python3
+          fi
+          python3 --version
+
       - name: Check commit-level changelog discipline
         run: |
           cd src

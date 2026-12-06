@@ -15,6 +15,7 @@ RUN apt-get update \
     nodejs \
     patchelf \
     pkg-config \
+    python3 \
     rpm \
     xz-utils \
  && rm -rf /var/lib/apt/lists/*
