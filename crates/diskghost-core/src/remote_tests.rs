@@ -3869,16 +3869,45 @@ fn agent_stat_paths_distinguish_file_directory_missing_and_permission_unknown() 
         "directory input must stay typed occupied evidence: {:?}",
         stats[2]
     );
-    assert_eq!(
+    assert_ne!(
         stats[3],
-        RemotePathEvidence::Unknown,
-        "permission failure must not collapse into absence"
+        RemotePathEvidence::Missing,
+        "permission failure must never collapse into absence"
     );
+    if unsafe { libc::geteuid() } != 0 {
+        assert_eq!(
+            stats[3],
+            RemotePathEvidence::Unknown,
+            "unprivileged permission failure must stay unknown"
+        );
+    }
     assert!(
         x.frames.lock().unwrap().iter().any(|f| f["op"] == "stat"),
         "the request must use protocol stat, not shell probes"
     );
 }
+
+#[test]
+fn agent_stat_error_kinds_other_than_missing_are_unknown() {
+    use serde_json::json;
+
+    for kind in ["permission", "error", "unexpected"] {
+        let frame = json!({"p": "/x", "err": kind, "kind": kind});
+        assert_eq!(
+            crate::remote::agent_stat_evidence(&frame),
+            Some(RemotePathEvidence::Unknown),
+            "{kind} must stay unknown"
+        );
+    }
+    let missing = json!({"p": "/x", "err": "not found", "kind": "missing"});
+    assert_eq!(
+        crate::remote::agent_stat_evidence(&missing),
+        Some(RemotePathEvidence::Missing)
+    );
+    let malformed = json!({"p": "/x", "err": null, "s": 1});
+    assert_eq!(crate::remote::agent_stat_evidence(&malformed), None);
+}
+
 #[test]
 #[cfg(unix)]
 fn the_agent_tier_resolves_the_same_location_as_the_shell_tier() {

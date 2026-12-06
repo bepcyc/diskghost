@@ -2388,6 +2388,33 @@ pub(crate) fn agent_subvol_uuid(v: &serde_json::Value) -> Option<String> {
         .then(|| uuid.to_ascii_lowercase())
 }
 
+pub(crate) fn agent_stat_evidence(s: &serde_json::Value) -> Option<RemotePathEvidence> {
+    if s["err"].is_null() {
+        let (Some(size), Some(mtime_ns), Some(dev), Some(ino)) = (
+            s["s"].as_u64(),
+            s["m"].as_u64(),
+            s["d"].as_u64(),
+            s["i"].as_u64(),
+        ) else {
+            return None;
+        };
+        Some(RemotePathEvidence::Occupied(RemotePathStat {
+            size,
+            mtime_ns,
+            mtime_exact: true,
+            dev,
+            ino,
+            is_dir: s["dir"] == true,
+            is_file: s["file"] == true,
+            metadata_valid: true,
+        }))
+    } else if s["kind"] == "missing" {
+        Some(RemotePathEvidence::Missing)
+    } else {
+        Some(RemotePathEvidence::Unknown)
+    }
+}
+
 impl AgentExec<'_> {
     /// Send `reqs` in one session; every frame of the answer.
     fn request(&self, reqs: &[serde_json::Value]) -> io::Result<Vec<serde_json::Value>> {
@@ -2505,29 +2532,8 @@ impl AgentExec<'_> {
             let Some(p) = s["p"].as_str() else {
                 continue;
             };
-            let state = if s["err"].is_null() {
-                let (Some(size), Some(mtime_ns), Some(dev), Some(ino)) = (
-                    s["s"].as_u64(),
-                    s["m"].as_u64(),
-                    s["d"].as_u64(),
-                    s["i"].as_u64(),
-                ) else {
-                    continue;
-                };
-                RemotePathEvidence::Occupied(RemotePathStat {
-                    size,
-                    mtime_ns,
-                    mtime_exact: true,
-                    dev,
-                    ino,
-                    is_dir: s["dir"] == true,
-                    is_file: s["file"] == true,
-                    metadata_valid: true,
-                })
-            } else if s["kind"] == "missing" {
-                RemotePathEvidence::Missing
-            } else {
-                RemotePathEvidence::Unknown
+            let Some(state) = agent_stat_evidence(s) else {
+                continue;
             };
             by_path.insert(p.to_string(), state);
         }
