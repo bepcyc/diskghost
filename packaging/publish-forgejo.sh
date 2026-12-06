@@ -32,7 +32,7 @@ notes=$(awk -v head="## [${tag#v}]" '
     found && index($0, "## [") == 1 {exit}
     found {print}
 ' CHANGELOG.md)
-printf '%s\n' "$notes" | grep -Eq '^- ' || {
+printf '%s\n' "$notes" | grep -Eq '^-[[:space:]]+[^[:space:]]' || {
     echo "no changelog bullets for $tag; run scripts/check-release.sh first" >&2
     exit 1
 }

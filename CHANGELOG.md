@@ -18,8 +18,11 @@ change set as the code they describe.
   a continuation inside a bullet block in the single canonical top-level
   `Unreleased` section. A release heading inserted inside an old release cannot
   reuse that release's bullets as evidence. Forgejo workflows install Python
-  explicitly because the prebuilt Rust runner image does not contain it. Clean
-  two-parent
+  explicitly because the prebuilt Rust runner image does not contain it. Empty
+  bullets, whole-file rewrite churn, diff lines beginning with `+++`, reused
+  existing bullets, and a misplaced bottom `Unreleased` section no longer count
+  as fresh evidence; release publication also requires substantive bullet text.
+  Clean two-parent
   merges carry no extra content and remain exempt because the merged commits
   are checked individually.
 

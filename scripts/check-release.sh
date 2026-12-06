@@ -38,7 +38,7 @@ printf '%s\n' "$section" | grep -Eq '^### .+' || {
     echo "FAIL: CHANGELOG.md has no structured section for $want" >&2
     exit 1
 }
-printf '%s\n' "$section" | grep -Eq '^- ' || {
+printf '%s\n' "$section" | grep -Eq '^-[[:space:]]+[^[:space:]]' || {
     echo "FAIL: CHANGELOG.md section for $want has no change bullets" >&2
     exit 1
 }

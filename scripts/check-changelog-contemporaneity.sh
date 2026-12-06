@@ -344,7 +344,139 @@ PYINSERT
         return 1
     }
 
-    # 18. Without any release tag the base is ambiguous and must fail closed.
+    # 18. An empty bullet is formatting debris, not a changelog entry, even
+    # when it has one or more spaces after the dash.
+    setup_repo "$tmp/emptybullet"
+    insert_after_unreleased $'### Fixed\n\n-   '
+    echo code > code.txt
+    git add CHANGELOG.md code.txt
+    git commit -q -m 'fix: empty bullet abuse'
+    set +e
+    ./scripts/check-changelog-contemporaneity.sh v0.1.0 >"$tmp/emptybullet.out" 2>&1
+    rc=$?
+    set -e
+    [ "$rc" -ne 0 ] || { echo 'selftest FAIL: empty bullet passed' >&2; return 1; }
+
+    # 19. A full-file rewrite cannot launder an existing bullet into fresh
+    # evidence. Added lines beginning with +++ are diff payload, not file
+    # headers; the old-release bullet must remain outside Unreleased.
+    setup_repo "$tmp/plusplusrewrite"
+    python3 - <<'PYREWRITE'
+from pathlib import Path
+plus = "\n".join(f"+++payload{i}" for i in range(1, 8))
+Path("CHANGELOG.md").write_text(f"""# Changelog
+
+{plus}
+
+## [Unreleased]
+
+### Fixed
+
+## [0.1.0] - 2026-01-01
+
+### Fixed
+
+- Existing release bullet.
+""")
+PYREWRITE
+    echo code > code.txt
+    git add CHANGELOG.md code.txt
+    git commit -q -m 'fix: plus-payload rewrite abuse'
+    set +e
+    ./scripts/check-changelog-contemporaneity.sh v0.1.0 >"$tmp/plusplusrewrite.out" 2>&1
+    rc=$?
+    set -e
+    [ "$rc" -ne 0 ] || { echo 'selftest FAIL: plus-payload rewrite passed' >&2; cat "$tmp/plusplusrewrite.out" >&2; return 1; }
+
+    # Positive control for the same rewrite shape: a genuinely new substantive
+    # bullet after +++ payload lines is still recognized at the correct line.
+    setup_repo "$tmp/plusplusvalid"
+    python3 - <<'PYREWRITE'
+from pathlib import Path
+plus = "\n".join(f"+++payload{i}" for i in range(1, 8))
+Path("CHANGELOG.md").write_text(f"""# Changelog
+
+{plus}
+
+## [Unreleased]
+
+### Fixed
+
+- New substantive entry.
+
+## [0.1.0] - 2026-01-01
+
+### Fixed
+
+- Existing release bullet.
+""")
+PYREWRITE
+    echo code > code.txt
+    git add CHANGELOG.md code.txt
+    git commit -q -m 'fix: plus-payload rewrite with entry'
+    ./scripts/check-changelog-contemporaneity.sh v0.1.0 >"$tmp/plusplusvalid.out" 2>&1 || {
+        echo 'selftest FAIL: valid plus-payload rewrite rejected' >&2
+        cat "$tmp/plusplusvalid.out" >&2
+        return 1
+    }
+
+    # 20. Moving or rewriting an already documented bullet is churn, not a
+    # same-commit entry for a new code change.
+    setup_repo "$tmp/reusedbullet"
+    insert_after_unreleased $'### Fixed\n\n- Already documented bullet.'
+    echo initial-code > code.txt
+    git add CHANGELOG.md code.txt
+    git commit -q -m 'fix: initially documented change'
+    python3 - <<'PYCHURN'
+from pathlib import Path
+p = Path("CHANGELOG.md")
+text = p.read_text()
+line = "- Already documented bullet.\n"
+assert line in text
+text = text.replace(line, "", 1)
+marker = "## [0.1.0] - 2026-01-01"
+text = text.replace(marker, line + "\n" + marker, 1)
+p.write_text(text)
+PYCHURN
+    echo more-code > more-code.txt
+    git add CHANGELOG.md more-code.txt
+    git commit -q -m 'fix: reused bullet churn abuse'
+    set +e
+    ./scripts/check-changelog-contemporaneity.sh v0.1.0 >"$tmp/reusedbullet.out" 2>&1
+    rc=$?
+    set -e
+    [ "$rc" -ne 0 ] || { echo 'selftest FAIL: reused existing bullet passed' >&2; cat "$tmp/reusedbullet.out" >&2; return 1; }
+
+    # 21. A single bottom Unreleased is still misplaced: the canonical first
+    # release heading must be Unreleased.
+    setup_repo "$tmp/bottomunreleased"
+    python3 - <<'PYBOTTOM'
+from pathlib import Path
+Path("CHANGELOG.md").write_text("""# Changelog
+
+## [0.1.0] - 2026-01-01
+
+### Fixed
+
+- Existing release bullet.
+
+## [Unreleased]
+
+### Fixed
+
+- Bottom misplaced entry.
+""")
+PYBOTTOM
+    echo code > code.txt
+    git add CHANGELOG.md code.txt
+    git commit -q -m 'fix: bottom unreleased abuse'
+    set +e
+    ./scripts/check-changelog-contemporaneity.sh v0.1.0 >"$tmp/bottomunreleased.out" 2>&1
+    rc=$?
+    set -e
+    [ "$rc" -ne 0 ] || { echo 'selftest FAIL: bottom Unreleased passed' >&2; return 1; }
+
+    # 22. Without any release tag the base is ambiguous and must fail closed.
     mkdir "$tmp/notag"
     copy_gate "$tmp/notag"
     cd "$tmp/notag"

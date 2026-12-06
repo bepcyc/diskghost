@@ -49,28 +49,41 @@ def real_exemption_trailer(commit: str) -> bool:
 
 
 def added_lines(diff: str) -> list[tuple[int, str]]:
-    """Return (postimage line number, text) for every added line in a unified diff."""
+    """Return (postimage line number, text) for every added line in a unified diff.
+
+    Inside a hunk, every content line carries a leading space, plus, minus, or
+    backslash prefix. An added changelog line whose text starts with ``++``
+    appears as ``+++...``; treating it as a file header desynchronizes the
+    postimage line counter and can move an old-release bullet into ``Unreleased``.
+    """
     out: list[tuple[int, str]] = []
     new_line: int | None = None
+    in_hunk = False
     hunk_re = re.compile(r"^@@ -\d+(?:,\d+)? \+(\d+)(?:,\d+)? @@")
     for line in diff.splitlines():
+        if line.startswith("diff --git "):
+            in_hunk = False
+            new_line = None
+            continue
         if line.startswith("@@"):
             match = hunk_re.match(line)
             new_line = int(match.group(1)) if match else None
+            in_hunk = match is not None
             continue
-        if line.startswith("+++") or line.startswith("---"):
-            continue
-        if new_line is None:
+        if not in_hunk or new_line is None:
             continue
         if line.startswith("+"):
             out.append((new_line, line[1:]))
             new_line += 1
         elif line.startswith("-"):
             continue
+        elif line.startswith(" "):
+            new_line += 1
         elif line.startswith("\\"):
             continue
         else:
-            new_line += 1
+            in_hunk = False
+            new_line = None
     return out
 
 
@@ -103,15 +116,44 @@ def containing_heading(headings: list[tuple[int, str]], line_no: int) -> str | N
     return containing
 
 
+def nonempty_bullet(text: str) -> bool:
+    """True for a Markdown bullet with at least one non-whitespace character."""
+    stripped = text.lstrip()
+    return (
+        len(stripped) > 1
+        and stripped.startswith("-")
+        and stripped[1].isspace()
+        and bool(stripped[1:].strip())
+    )
+
+
+def normalized_line(text: str) -> str:
+    return re.sub(r"\s+", " ", text.strip())
+
+
+def preimage_normalized_lines(commit: str) -> set[str]:
+    """Normalized changelog lines already present in any parent.
+
+    Rewriting or moving the whole file makes every existing bullet look like an
+    addition in the raw diff. Such churn is not contemporaneous evidence; only
+    text absent from every parent can prove a new or materially edited entry.
+    """
+    lines: set[str] = set()
+    for parent in commit_parents(commit):
+        shown = git(["show", f"{parent}:{CHANGELOG}"], check=False)
+        if shown.returncode == 0:
+            lines.update(normalized_line(line) for line in shown.stdout.splitlines() if line.strip())
+    return lines
+
+
 def bullet_content_line(lines: list[str], line_no: int) -> bool:
-    """True when a postimage line is a bullet or a continuation inside a bullet block."""
+    """True when a postimage line is a substantive bullet or continuation."""
     if line_no < 1 or line_no > len(lines):
         return False
     text = lines[line_no - 1]
     if not text.strip():
         return False
-    stripped = text.lstrip()
-    if stripped.startswith("- "):
+    if nonempty_bullet(text):
         return True
     if not text.startswith((" ", "\t")):
         return False
@@ -119,8 +161,7 @@ def bullet_content_line(lines: list[str], line_no: int) -> bool:
         candidate = lines[previous]
         if not candidate.strip():
             return False
-        candidate_stripped = candidate.lstrip()
-        if candidate_stripped.startswith("- "):
+        if nonempty_bullet(candidate):
             return True
         if candidate.startswith("##") or candidate.startswith("###"):
             return False
@@ -144,15 +185,23 @@ def meaningful_changelog_evidence(commit: str, diff: str) -> bool:
     if shown.returncode != 0:
         return False
     postimage = shown.stdout.splitlines()
+    for line_no, text in additions:
+        if line_no < 1 or line_no > len(postimage) or postimage[line_no - 1] != text:
+            return False
     headings = heading_sections(postimage)
     unreleased_positions = [idx for idx, (_, title) in enumerate(headings) if title == "Unreleased"]
     if len(unreleased_positions) != 1:
         return False
     unreleased_idx = unreleased_positions[0]
+    if unreleased_idx != 0:
+        return False
     unreleased_line = headings[unreleased_idx][0]
     unreleased_end = headings[unreleased_idx + 1][0] if unreleased_idx + 1 < len(headings) else len(postimage) + 1
 
+    existing = preimage_normalized_lines(commit)
     for line_no, text in additions:
+        if normalized_line(text) in existing:
+            continue
         if unreleased_line < line_no < unreleased_end and bullet_content_line(postimage, line_no):
             return True
 
@@ -171,16 +220,21 @@ def meaningful_changelog_evidence(commit: str, diff: str) -> bool:
         # resulting postimage section is coherent; an empty or misplaced heading
         # is not. The content need not be textually added by this patch because
         # moving a section heading is represented only as the heading addition.
-        section_has_heading = False
-        section_has_bullet = False
+        section_valid = False
+        in_subsection = False
+        subsection_has_bullet = False
         for post_line in postimage[heading_line:]:
             if release_heading(post_line) is not None:
                 break
             if post_line.startswith("### "):
-                section_has_heading = True
-            elif post_line.startswith("- "):
-                section_has_bullet = True
-        if section_has_heading and section_has_bullet:
+                if in_subsection and subsection_has_bullet:
+                    section_valid = True
+                    break
+                in_subsection = True
+                subsection_has_bullet = False
+            elif in_subsection and nonempty_bullet(post_line):
+                subsection_has_bullet = True
+        if section_valid or (in_subsection and subsection_has_bullet):
             return True
     return False
 
