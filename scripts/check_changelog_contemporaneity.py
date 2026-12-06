@@ -103,6 +103,32 @@ def containing_heading(headings: list[tuple[int, str]], line_no: int) -> str | N
     return containing
 
 
+def bullet_content_line(lines: list[str], line_no: int) -> bool:
+    """True when a postimage line is a bullet or a continuation inside a bullet block."""
+    if line_no < 1 or line_no > len(lines):
+        return False
+    text = lines[line_no - 1]
+    if not text.strip():
+        return False
+    stripped = text.lstrip()
+    if stripped.startswith("- "):
+        return True
+    if not text.startswith((" ", "\t")):
+        return False
+    for previous in range(line_no - 2, -1, -1):
+        candidate = lines[previous]
+        if not candidate.strip():
+            return False
+        candidate_stripped = candidate.lstrip()
+        if candidate_stripped.startswith("- "):
+            return True
+        if candidate.startswith("##") or candidate.startswith("###"):
+            return False
+        if not candidate.startswith((" ", "\t")):
+            return False
+    return False
+
+
 def meaningful_changelog_evidence(commit: str, diff: str) -> bool:
     """True when the patch adds evidence in Unreleased or in a coherent release section.
 
@@ -111,7 +137,7 @@ def meaningful_changelog_evidence(commit: str, diff: str) -> bool:
     allowed when the patch adds a semantic release heading and the resulting
     postimage section is coherent beneath that exact heading.
     """
-    additions = [(no, text) for no, text in added_lines(diff) if significant_kind(text)]
+    additions = [(no, text) for no, text in added_lines(diff) if text.strip()]
     if not additions:
         return False
     shown = git(["show", f"{commit}:{CHANGELOG}"], check=False)
@@ -121,8 +147,7 @@ def meaningful_changelog_evidence(commit: str, diff: str) -> bool:
     headings = heading_sections(postimage)
 
     for line_no, text in additions:
-        kind = significant_kind(text)
-        if kind in {"bullet", "section-heading"} and containing_heading(headings, line_no) == "Unreleased":
+        if containing_heading(headings, line_no) == "Unreleased" and bullet_content_line(postimage, line_no):
             return True
 
     added_release_headings = [

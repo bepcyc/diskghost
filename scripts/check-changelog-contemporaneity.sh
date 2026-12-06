@@ -143,7 +143,51 @@ PYINSERT
     set -e
     [ "$rc" -ne 0 ] || { echo 'selftest FAIL: whitespace-only changelog edit passed' >&2; return 1; }
 
-    # 7. A bullet added to an old release section does not count for a new fix.
+    # 7. A bare subsection heading under Unreleased is structure, not a
+    # user-visible entry; it must not satisfy the gate without a bullet.
+    setup_repo "$tmp/headingonlyunreleased"
+    insert_after_unreleased $'### Fixed'
+    echo code > code.txt
+    git add CHANGELOG.md code.txt
+    git commit -q -m 'fix: heading-only unreleased abuse'
+    set +e
+    ./scripts/check-changelog-contemporaneity.sh v0.1.0 >"$tmp/headingonlyunreleased.out" 2>&1
+    rc=$?
+    set -e
+    [ "$rc" -ne 0 ] || { echo 'selftest FAIL: heading-only Unreleased edit passed' >&2; return 1; }
+
+    # 8. Extending an existing Unreleased bullet in the same commit is real
+    # evidence even when the patch adds continuation lines rather than a new
+    # bullet; random unstructured prose is not.
+    setup_repo "$tmp/continuationevidence"
+    insert_after_unreleased $'### Fixed
+
+- Existing unreleased bullet.'
+    echo code > code.txt
+    git add CHANGELOG.md code.txt
+    git commit -q -m 'fix: initial documented change'
+    sed -i '/^- Existing unreleased bullet\.$/a\  Same-commit continuation evidence.' CHANGELOG.md
+    echo more-code > more-code.txt
+    git add CHANGELOG.md more-code.txt
+    git commit -q -m 'fix: extend documented change'
+    ./scripts/check-changelog-contemporaneity.sh v0.1.0 >"$tmp/continuationevidence.out" 2>&1 || {
+        echo 'selftest FAIL: bullet continuation evidence rejected' >&2
+        cat "$tmp/continuationevidence.out" >&2
+        return 1
+    }
+
+    setup_repo "$tmp/unstructuredprose"
+    insert_after_unreleased 'Random unstructured prose.'
+    echo code > code.txt
+    git add CHANGELOG.md code.txt
+    git commit -q -m 'fix: unstructured prose abuse'
+    set +e
+    ./scripts/check-changelog-contemporaneity.sh v0.1.0 >"$tmp/unstructuredprose.out" 2>&1
+    rc=$?
+    set -e
+    [ "$rc" -ne 0 ] || { echo 'selftest FAIL: unstructured prose passed' >&2; return 1; }
+
+    # 9. A bullet added to an old release section does not count for a new fix.
     setup_repo "$tmp/oldsection"
     sed -i '/^- Existing release bullet\.$/a- Retroactively edited old bullet.' CHANGELOG.md
     echo code > code.txt
@@ -155,7 +199,7 @@ PYINSERT
     set -e
     [ "$rc" -ne 0 ] || { echo 'selftest FAIL: bullet in old release section passed' >&2; return 1; }
 
-    # 8. Release preparation passes when the same patch adds a semantic release
+    # 10. Release preparation passes when the same patch adds a semantic release
     # heading and structured content beneath that exact heading.
     setup_repo "$tmp/releaseprep"
     insert_after_unreleased $'## [0.2.0] - 2026-01-02\n\n### Fixed\n\n- Prepared release entry.'
@@ -168,7 +212,7 @@ PYINSERT
         return 1
     }
 
-    # 9. Real release preparation may add only the semantic heading above
+    # 11. Real release preparation may add only the semantic heading above
     # already-written Unreleased entries; the resulting section must be
     # coherent in the postimage.
     setup_repo "$tmp/headingonlyrelease"
@@ -186,7 +230,7 @@ PYINSERT
         return 1
     }
 
-    # 10. An empty semantic heading is not evidence.
+    # 12. An empty semantic heading is not evidence.
     setup_repo "$tmp/emptyreleaseheading"
     insert_after_unreleased $'## [0.2.0] - 2026-01-02'
     echo release > release.txt
@@ -198,7 +242,7 @@ PYINSERT
     set -e
     [ "$rc" -ne 0 ] || { echo 'selftest FAIL: empty release heading passed' >&2; return 1; }
 
-    # 11. A clean merge introduces no extra content; the merged branch commits
+    # 13. A clean merge introduces no extra content; the merged branch commits
     # are checked individually, so the merge itself need not repeat evidence.
     setup_repo "$tmp/cleanmerge"
     git checkout -q -b side
@@ -217,7 +261,7 @@ PYINSERT
         return 1
     }
 
-    # 12. Manual/conflict-resolution content in a merge is real content and
+    # 14. Manual/conflict-resolution content in a merge is real content and
     # cannot hide behind --no-merges or the branch commits.
     setup_repo "$tmp/evilmerge"
     echo base > conflict.txt
@@ -246,7 +290,7 @@ PYINSERT
         return 1
     }
 
-    # 13. Octopus merges fail closed when not explicitly exempt because Git
+    # 15. Octopus merges fail closed when not explicitly exempt because Git
     # cannot produce a remerge diff for them and silent manual content is worse
     # than rejecting a rare merge shape.
     setup_repo "$tmp/octopusmerge"
@@ -275,7 +319,7 @@ PYINSERT
         return 1
     }
 
-    # 14. Without any release tag the base is ambiguous and must fail closed.
+    # 16. Without any release tag the base is ambiguous and must fail closed.
     mkdir "$tmp/notag"
     copy_gate "$tmp/notag"
     cd "$tmp/notag"
