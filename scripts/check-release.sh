@@ -45,9 +45,11 @@ printf '%s\n' "$section" | grep -Eq '^- ' || {
 echo "changelog=$want section present"
 
 # Contemporaneity is commit-granular: since the previous release, every
-# non-merge commit must carry its changelog entry or explicitly declare that
-# it is not user-visible. Exclude the tag being released when the workflow
-# runs after that tag object already exists locally.
+# content-bearing commit must carry its changelog entry or explicitly declare
+# that it is not user-visible. Clean merge commits are exempt only when
+# git --remerge-diff proves they add no conflict-resolution/manual content.
+# Exclude the tag being released when the workflow runs after that tag object
+# already exists locally.
 previous=$(git tag --merged HEAD --sort=-v:refname \
     | grep -E '^v[0-9]+\.[0-9]+\.[0-9]+$' \
     | grep -v -x "v$want" | head -1 || true)

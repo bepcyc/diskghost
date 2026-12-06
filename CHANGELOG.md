@@ -6,6 +6,15 @@ change set as the code they describe.
 
 ## [Unreleased]
 
+### Process
+
+- Changelog contemporaneity enforcement is hardened: exemption must be a real
+  Git trailer parsed by `git interpret-trailers`, added entries must land under
+  `Unreleased` or form a coherent semantic release section, and merge
+  conflict-resolution/manual content is inspected with `git --remerge-diff`.
+  Clean merges carry no extra content and remain exempt because the merged
+  commits are checked individually.
+
 ## [0.15.17] - 2026-12-06
 
 ### Fixed

@@ -1,40 +1,78 @@
 #!/usr/bin/env bash
-# Changelog contemporaneity gate: every non-merge commit after the newest
-# release tag must either carry its changelog entry in the same commit or
-# explicitly declare that it is not user-visible:
+# Changelog contemporaneity gate. Every commit after the newest release tag
+# must either carry its changelog entry in the same commit or explicitly declare
+# that it is not user-visible with the exact Git trailer:
 #
 #   Changelog: not-user-visible
 #
-# A commit that touches CHANGELOG.md passes only when its patch adds a release
-# heading, section heading, or bullet; a whitespace-only edit is not an entry.
-# This is intentionally commit-granular: a later release-preparation commit is
-# exactly the retrospective reconstruction this gate exists to reject.
+# The checker is commit-granular: a later release-preparation commit is exactly
+# the retrospective reconstruction this gate exists to reject. The Python
+# implementation uses real Git trailer parsing, validates the section in which
+# the changelog entry landed, and uses git --remerge-diff so conflict-resolution
+# content in a merge commit cannot bypass the rule.
 set -euo pipefail
 
 script_path=$(readlink -f "$0")
-cd "$(dirname "$0")/.."
+script_dir=$(dirname "$script_path")
+python_gate="$script_dir/check_changelog_contemporaneity.py"
+cd "$script_dir/.."
 
 usage() {
     echo "usage: $0 [<base-release-tag>] | $0 --selftest" >&2
 }
 
-selftest() {
-    local tmp repo rc
-    tmp=$(mktemp -d /tmp/dg-changelog-gate-test.XXXXXX)
-    trap 'rm -rf -- "$tmp"' RETURN
-    repo="$tmp/repo"
-    mkdir -p "$repo/scripts"
-    cp "$script_path" "$repo/scripts/check-changelog-contemporaneity.sh"
-    chmod +x "$repo/scripts/check-changelog-contemporaneity.sh"
-    cd "$repo"
-    git init -q
+copy_gate() {
+    local dest=$1
+    mkdir -p "$dest/scripts"
+    cp "$script_path" "$dest/scripts/check-changelog-contemporaneity.sh"
+    cp "$python_gate" "$dest/scripts/check_changelog_contemporaneity.py"
+    chmod +x "$dest/scripts/check-changelog-contemporaneity.sh" "$dest/scripts/check_changelog_contemporaneity.py"
+}
+
+setup_repo() {
+    local dest=$1
+    mkdir -p "$dest"
+    copy_gate "$dest"
+    cd "$dest"
+    git init -q -b main
     git config user.name test
     git config user.email test@example.invalid
     echo base > README.md
-    git add README.md scripts/check-changelog-contemporaneity.sh
+    cat > CHANGELOG.md <<'EOF'
+# Changelog
+
+## [Unreleased]
+
+## [0.1.0] - 2026-01-01
+
+### Fixed
+
+- Existing release bullet.
+EOF
+    git add README.md CHANGELOG.md scripts/check-changelog-contemporaneity.sh scripts/check_changelog_contemporaneity.py
     git commit -q -m 'test base'
     git tag v0.1.0
+}
 
+selftest() {
+    local tmp rc
+    tmp=$(mktemp -d /tmp/dg-changelog-gate-test.XXXXXX)
+    trap 'rm -rf -- "$tmp"' RETURN
+
+    insert_after_unreleased() {
+        python3 - "$1" <<'PYINSERT'
+from pathlib import Path
+import sys
+p = Path("CHANGELOG.md")
+text = p.read_text()
+needle = "## [Unreleased]\n"
+assert needle in text
+p.write_text(text.replace(needle, needle + "\n" + sys.argv[1] + "\n", 1))
+PYINSERT
+    }
+
+    # 1. An undocumented commit must fail.
+    setup_repo "$tmp/unmarked"
     echo code > code.txt
     git add code.txt
     git commit -q -m 'fix: unmarked code change'
@@ -49,26 +87,31 @@ selftest() {
         return 1
     }
 
-    git reset -q --hard v0.1.0
-    printf '# Changelog\n\n- Test-visible fix.\n' > CHANGELOG.md
+    # 2. A bullet/section added under Unreleased in the same commit passes.
+    setup_repo "$tmp/documented"
+    insert_after_unreleased $'### Fixed\n\n- Test-visible fix.'
     echo code > code.txt
     git add CHANGELOG.md code.txt
     git commit -q -m 'fix: documented code change'
     ./scripts/check-changelog-contemporaneity.sh v0.1.0 >"$tmp/documented.out" 2>&1 || {
-        echo 'selftest FAIL: same-commit changelog entry rejected' >&2
+        echo 'selftest FAIL: same-commit Unreleased entry rejected' >&2
         cat "$tmp/documented.out" >&2
         return 1
     }
 
+    # 3. An exact, real Git trailer passes.
+    setup_repo "$tmp/trailer"
     echo chore > chore.txt
     git add chore.txt
     git commit -q -m 'chore: internal cleanup' -m 'Changelog: not-user-visible'
     ./scripts/check-changelog-contemporaneity.sh v0.1.0 >"$tmp/trailer.out" 2>&1 || {
-        echo 'selftest FAIL: explicit not-user-visible trailer rejected' >&2
+        echo 'selftest FAIL: exact Git trailer rejected' >&2
         cat "$tmp/trailer.out" >&2
         return 1
     }
 
+    # 4. A malformed value is not the exact exemption.
+    setup_repo "$tmp/badtrailer"
     echo bad > bad.txt
     git add bad.txt
     git commit -q -m 'fix: malformed exemption trailer' -m 'Changelog: not-user-visible extra'
@@ -77,8 +120,20 @@ selftest() {
     rc=$?
     set -e
     [ "$rc" -ne 0 ] || { echo 'selftest FAIL: malformed exemption trailer passed' >&2; return 1; }
-    git reset -q --hard HEAD~1
 
+    # 5. A lookalike line outside the final Git trailer block is not a trailer.
+    setup_repo "$tmp/disjointtrailer"
+    echo bad > bad.txt
+    git add bad.txt
+    git commit -q -m 'fix: disjoint exemption lookalike' -m 'Changelog: not-user-visible' -m 'Co-Authored-By: Test <test@example.invalid>'
+    set +e
+    ./scripts/check-changelog-contemporaneity.sh v0.1.0 >"$tmp/disjointtrailer.out" 2>&1
+    rc=$?
+    set -e
+    [ "$rc" -ne 0 ] || { echo 'selftest FAIL: disjoint trailer lookalike passed' >&2; return 1; }
+
+    # 6. A whitespace-only changelog edit is not an entry.
+    setup_repo "$tmp/whitespace"
     printf '\n' >> CHANGELOG.md
     git add CHANGELOG.md
     git commit -q -m 'docs: whitespace-only changelog edit'
@@ -88,14 +143,116 @@ selftest() {
     set -e
     [ "$rc" -ne 0 ] || { echo 'selftest FAIL: whitespace-only changelog edit passed' >&2; return 1; }
 
+    # 7. A bullet added to an old release section does not count for a new fix.
+    setup_repo "$tmp/oldsection"
+    sed -i '/^- Existing release bullet\.$/a- Retroactively edited old bullet.' CHANGELOG.md
+    echo code > code.txt
+    git add CHANGELOG.md code.txt
+    git commit -q -m 'fix: wrong changelog section'
+    set +e
+    ./scripts/check-changelog-contemporaneity.sh v0.1.0 >"$tmp/oldsection.out" 2>&1
+    rc=$?
+    set -e
+    [ "$rc" -ne 0 ] || { echo 'selftest FAIL: bullet in old release section passed' >&2; return 1; }
+
+    # 8. Release preparation passes when the same patch adds a semantic release
+    # heading and structured content beneath that exact heading.
+    setup_repo "$tmp/releaseprep"
+    insert_after_unreleased $'## [0.2.0] - 2026-01-02\n\n### Fixed\n\n- Prepared release entry.'
+    echo release > release.txt
+    git add CHANGELOG.md release.txt
+    git commit -q -m 'chore(release): prepare v0.2.0'
+    ./scripts/check-changelog-contemporaneity.sh v0.1.0 >"$tmp/releaseprep.out" 2>&1 || {
+        echo 'selftest FAIL: coherent release-section entry rejected' >&2
+        cat "$tmp/releaseprep.out" >&2
+        return 1
+    }
+
+    # 9. Real release preparation may add only the semantic heading above
+    # already-written Unreleased entries; the resulting section must be
+    # coherent in the postimage.
+    setup_repo "$tmp/headingonlyrelease"
+    insert_after_unreleased $'### Fixed\n\n- Entry written with the fix.'
+    echo code > code.txt
+    git add CHANGELOG.md code.txt
+    git commit -q -m 'fix: documented before release preparation'
+    insert_after_unreleased $'## [0.2.0] - 2026-01-02'
+    echo release > release.txt
+    git add CHANGELOG.md release.txt
+    git commit -q -m 'chore(release): prepare v0.2.0'
+    ./scripts/check-changelog-contemporaneity.sh v0.1.0 >"$tmp/headingonlyrelease.out" 2>&1 || {
+        echo 'selftest FAIL: heading-only coherent release preparation rejected' >&2
+        cat "$tmp/headingonlyrelease.out" >&2
+        return 1
+    }
+
+    # 10. An empty semantic heading is not evidence.
+    setup_repo "$tmp/emptyreleaseheading"
+    insert_after_unreleased $'## [0.2.0] - 2026-01-02'
+    echo release > release.txt
+    git add CHANGELOG.md release.txt
+    git commit -q -m 'chore(release): empty heading abuse'
+    set +e
+    ./scripts/check-changelog-contemporaneity.sh v0.1.0 >"$tmp/emptyreleaseheading.out" 2>&1
+    rc=$?
+    set -e
+    [ "$rc" -ne 0 ] || { echo 'selftest FAIL: empty release heading passed' >&2; return 1; }
+
+    # 11. A clean merge introduces no extra content; the merged branch commits
+    # are checked individually, so the merge itself need not repeat evidence.
+    setup_repo "$tmp/cleanmerge"
+    git checkout -q -b side
+    insert_after_unreleased $'### Fixed\n\n- Side branch fix.'
+    echo side-code > side.txt
+    git add CHANGELOG.md side.txt
+    git commit -q -m 'fix: documented side branch change'
+    git checkout -q main
+    echo main-chore > main.txt
+    git add main.txt
+    git commit -q -m 'chore: main cleanup' -m 'Changelog: not-user-visible'
+    git merge -q --no-edit side
+    ./scripts/check-changelog-contemporaneity.sh v0.1.0 >"$tmp/cleanmerge.out" 2>&1 || {
+        echo 'selftest FAIL: clean merge rejected' >&2
+        cat "$tmp/cleanmerge.out" >&2
+        return 1
+    }
+
+    # 12. Manual/conflict-resolution content in a merge is real content and
+    # cannot hide behind --no-merges or the branch commits.
+    setup_repo "$tmp/evilmerge"
+    echo base > conflict.txt
+    git add conflict.txt
+    git commit -q -m 'chore: seed conflict' -m 'Changelog: not-user-visible'
+    git checkout -q -b side
+    echo side > conflict.txt
+    git add conflict.txt
+    git commit -q -m 'chore: side conflict' -m 'Changelog: not-user-visible'
+    git checkout -q main
+    echo main > conflict.txt
+    git add conflict.txt
+    git commit -q -m 'chore: main conflict' -m 'Changelog: not-user-visible'
+    git merge side >/dev/null 2>&1 || true
+    echo manually-resolved-extra-content > conflict.txt
+    git add conflict.txt
+    git commit -q --no-edit
+    set +e
+    ./scripts/check-changelog-contemporaneity.sh v0.1.0 >"$tmp/evilmerge.out" 2>&1
+    rc=$?
+    set -e
+    [ "$rc" -ne 0 ] || { echo 'selftest FAIL: evil merge content passed' >&2; return 1; }
+    grep -q 'merge conflict-resolution/manual content' "$tmp/evilmerge.out" || {
+        echo 'selftest FAIL: evil merge explanation missing' >&2
+        cat "$tmp/evilmerge.out" >&2
+        return 1
+    }
+
+    # 13. Without any release tag the base is ambiguous and must fail closed.
     mkdir "$tmp/notag"
+    copy_gate "$tmp/notag"
     cd "$tmp/notag"
-    git init -q
+    git init -q -b main
     git config user.name test
     git config user.email test@example.invalid
-    mkdir scripts
-    cp "$script_path" scripts/check-changelog-contemporaneity.sh
-    chmod +x scripts/check-changelog-contemporaneity.sh
     echo x > x
     git add .
     git commit -q -m initial
@@ -108,68 +265,15 @@ selftest() {
     echo 'changelog contemporaneity selftest PASS'
 }
 
-require_trailer_re='^Changelog: not-user-visible$'
-
-check_repo() {
-    local base=$1 commit subject touched meaningful trailer failures=0 count=0
-    git rev-parse --verify --quiet "$base^{commit}" >/dev/null || {
-        echo "FAIL: base release tag/commit not found: $base" >&2
-        return 1
-    }
-    git merge-base --is-ancestor "$base" HEAD || {
-        echo "FAIL: base $base is not an ancestor of HEAD" >&2
-        return 1
-    }
-
-    while IFS= read -r commit; do
-        [ -n "$commit" ] || continue
-        count=$((count + 1))
-        touched=0
-        meaningful=0
-        trailer=0
-        if git diff-tree --no-commit-id --name-only -r "$commit" | grep -qx 'CHANGELOG.md'; then
-            touched=1
-            if git show --format= --unified=0 "$commit" -- CHANGELOG.md \
-                | grep -Eq '^\+(## \[|### |- )'; then
-                meaningful=1
-            fi
-        fi
-        if git log -1 --format=%B "$commit" | grep -Eq "$require_trailer_re"; then
-            trailer=1
-        fi
-        if [ "$meaningful" = 0 ] && [ "$trailer" = 0 ]; then
-            failures=$((failures + 1))
-            subject=$(git log -1 --format='%h %s' "$commit")
-            echo "FAIL: $subject missing same-commit changelog evidence" >&2
-            if [ "$touched" = 1 ]; then
-                echo "  CHANGELOG.md was touched, but no release heading, section heading, or bullet was added." >&2
-            else
-                echo "  Add the user-visible changelog entry in this commit, or add trailer: Changelog: not-user-visible" >&2
-            fi
-        fi
-    done < <(git rev-list --no-merges --reverse "$base..HEAD")
-
-    if [ "$failures" -ne 0 ]; then
-        echo "FAIL: $failures commit(s) since $base reconstructed or omitted changelog evidence" >&2
-        return 1
-    fi
-    echo "OK: $count commit(s) since $base carry same-commit changelog evidence or explicit not-user-visible trailers"
-}
-
 case "${1:-}" in
     --selftest) selftest ;;
     -h|--help) usage ;;
     *)
         [ $# -le 1 ] || { usage; exit 2; }
-        base=${1:-}
-        if [ -z "$base" ]; then
-            base=$(git tag --merged HEAD --sort=-v:refname \
-                | grep -E '^v[0-9]+\.[0-9]+\.[0-9]+$' | head -1 || true)
-            [ -n "$base" ] || {
-                echo 'FAIL: no release tag v<major>.<minor>.<patch> is merged in HEAD; pass one explicitly' >&2
-                exit 1
-            }
-        fi
-        check_repo "$base"
+        [ -f "$python_gate" ] || {
+            echo "FAIL: missing Python checker $python_gate" >&2
+            exit 1
+        }
+        exec python3 "$python_gate" "$@"
         ;;
 esac
