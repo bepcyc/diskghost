@@ -630,9 +630,9 @@ fn visit<'s, 'c: 's>(
             // On a remote-rooted walk, identity dedup can never fire (fresh
             // inode per path), so the lexical cycle guard is the last bound.
             let on_remote_root = matches!((ctx.remote_root, sub_dev), (Some(r), Some(d)) if d == r);
-            let in_bounds = !(ctx.same_file_system && foreign)
-                && !sub_dev.is_some_and(|d| ctx.remote.contains(&d))
-                && !(on_remote_root && looks_like_cycle(&path));
+            let in_bounds = !(sub_dev.is_some_and(|d| ctx.remote.contains(&d))
+                || ctx.same_file_system && foreign
+                || on_remote_root && looks_like_cycle(&path));
             if descend && !in_bounds {
                 b.bound.push(path.clone());
             }
