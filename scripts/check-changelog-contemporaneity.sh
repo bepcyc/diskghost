@@ -246,7 +246,36 @@ PYINSERT
         return 1
     }
 
-    # 13. Without any release tag the base is ambiguous and must fail closed.
+    # 13. Octopus merges fail closed when not explicitly exempt because Git
+    # cannot produce a remerge diff for them and silent manual content is worse
+    # than rejecting a rare merge shape.
+    setup_repo "$tmp/octopusmerge"
+    git checkout -q -b side-one
+    echo one > one.txt
+    git add one.txt
+    git commit -q -m 'chore: first octopus side' -m 'Changelog: not-user-visible'
+    git checkout -q main
+    git checkout -q -b side-two
+    echo two > two.txt
+    git add two.txt
+    git commit -q -m 'chore: second octopus side' -m 'Changelog: not-user-visible'
+    git checkout -q main
+    echo main-independent > main-octopus.txt
+    git add main-octopus.txt
+    git commit -q -m 'chore: independent main octopus change' -m 'Changelog: not-user-visible'
+    git merge -q --no-edit side-one side-two
+    set +e
+    ./scripts/check-changelog-contemporaneity.sh v0.1.0 >"$tmp/octopusmerge.out" 2>&1
+    rc=$?
+    set -e
+    [ "$rc" -ne 0 ] || { echo 'selftest FAIL: octopus merge passed' >&2; return 1; }
+    grep -q 'octopus merge' "$tmp/octopusmerge.out" || {
+        echo 'selftest FAIL: octopus merge explanation missing' >&2
+        cat "$tmp/octopusmerge.out" >&2
+        return 1
+    }
+
+    # 14. Without any release tag the base is ambiguous and must fail closed.
     mkdir "$tmp/notag"
     copy_gate "$tmp/notag"
     cd "$tmp/notag"

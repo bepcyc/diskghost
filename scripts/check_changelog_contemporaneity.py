@@ -188,6 +188,12 @@ def check_repo(base: str) -> int:
         is_merge = len(parents) > 1
         diff = ""
         touched = False
+        subject = git(["log", "-1", "--format=%h %s", commit]).stdout.strip()
+        if len(parents) > 2 and not real_exemption_trailer(commit):
+            failures += 1
+            fail(f"{subject} is an octopus merge; --remerge-diff cannot prove whether manual content is present")
+            print("  split the merge into two-parent merges, or add exact Git trailer: Changelog: not-user-visible", file=sys.stderr)
+            continue
         if is_merge:
             manual = merge_manual_diff(commit)
             if not manual.strip():
@@ -208,7 +214,6 @@ def check_repo(base: str) -> int:
             continue
 
         failures += 1
-        subject = git(["log", "-1", "--format=%h %s", commit]).stdout.strip()
         fail(f"{subject} missing same-commit changelog evidence")
         if is_merge:
             print("  merge conflict-resolution/manual content is present; clean merges are the only automatic exemption", file=sys.stderr)

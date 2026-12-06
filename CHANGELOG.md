@@ -12,8 +12,9 @@ change set as the code they describe.
   Git trailer parsed by `git interpret-trailers`, added entries must land under
   `Unreleased` or form a coherent semantic release section, and merge
   conflict-resolution/manual content is inspected with `git --remerge-diff`.
-  Clean merges carry no extra content and remain exempt because the merged
-  commits are checked individually.
+  Octopus merges fail closed unless explicitly exempt because Git cannot prove
+  their remerge diff. Clean two-parent merges carry no extra content and remain
+  exempt because the merged commits are checked individually.
 
 ## [0.15.17] - 2026-12-06
 
