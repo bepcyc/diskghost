@@ -25,7 +25,10 @@ change set as the code they describe.
   A newly added release heading must name a version absent from the parent and
   may reuse only bullets already documented under `Unreleased` or written in
   that same release-preparation commit, never bullets copied, moved, or retitled
-  from an old release. Clean two-parent
+  from an old release. Markdown-invisible bullets inside fenced code, HTML
+  comments, or indented code do not count; release gates share the same parser,
+  and every subsection of a new release is checked for copied old content.
+  Clean two-parent
   merges carry no extra content and remain exempt because the merged commits
   are checked individually.
 

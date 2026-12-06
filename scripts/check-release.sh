@@ -29,19 +29,10 @@ done
     echo "FAIL: CHANGELOG.md is missing" >&2
     exit 1
 }
-section=$(awk -v head="## [$want]" '
-    index($0, head) == 1 {found=1; next}
-    found && index($0, "## [") == 1 {exit}
-    found {print}
-' CHANGELOG.md)
-printf '%s\n' "$section" | grep -Eq '^### .+' || {
-    echo "FAIL: CHANGELOG.md has no structured section for $want" >&2
+if ! python3 scripts/check_changelog_contemporaneity.py --validate-release-section "$want"; then
+    echo "FAIL: CHANGELOG.md section for $want lacks visible structured change bullets" >&2
     exit 1
-}
-printf '%s\n' "$section" | grep -Eq '^-[[:space:]]+[^[:space:]]' || {
-    echo "FAIL: CHANGELOG.md section for $want has no change bullets" >&2
-    exit 1
-}
+fi
 echo "changelog=$want section present"
 
 # Contemporaneity is commit-granular: since the previous release, every

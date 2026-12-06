@@ -32,10 +32,10 @@ notes=$(awk -v head="## [${tag#v}]" '
     found && index($0, "## [") == 1 {exit}
     found {print}
 ' CHANGELOG.md)
-printf '%s\n' "$notes" | grep -Eq '^-[[:space:]]+[^[:space:]]' || {
-    echo "no changelog bullets for $tag; run scripts/check-release.sh first" >&2
+if ! python3 scripts/check_changelog_contemporaneity.py --validate-release-section "${tag#v}"; then
+    echo "no visible structured changelog bullets for $tag; run scripts/check-release.sh first" >&2
     exit 1
-}
+fi
 release_json="$(curl -sk "${auth[@]}" "$api/repos/$repo/releases/tags/$tag" || true)"
 release_id="$(printf '%s' "$release_json" | jq -r '.id // empty' 2>/dev/null || true)"
 if [ -z "$release_id" ]; then

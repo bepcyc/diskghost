@@ -547,7 +547,77 @@ PYMOVE
     set -e
     [ "$rc" -ne 0 ] || { echo 'selftest FAIL: retitled release passed' >&2; cat "$tmp/retitledrelease.out" >&2; return 1; }
 
-    # 24. Without any release tag the base is ambiguous and must fail closed.
+    # 24. Markdown-invisible or non-rendered bullets are not entries: fenced
+    # code, HTML comments, and four-space indented code must all fail closed.
+    setup_repo "$tmp/fencedbullet"
+    insert_after_unreleased $'### Fixed\n\n```\n- Fake fenced entry.\n```'
+    echo code > code.txt
+    git add CHANGELOG.md code.txt
+    git commit -q -m 'fix: fenced bullet abuse'
+    set +e
+    ./scripts/check-changelog-contemporaneity.sh v0.1.0 >"$tmp/fencedbullet.out" 2>&1
+    rc=$?
+    set -e
+    [ "$rc" -ne 0 ] || { echo 'selftest FAIL: fenced bullet passed' >&2; cat "$tmp/fencedbullet.out" >&2; return 1; }
+
+    setup_repo "$tmp/commentbullet"
+    insert_after_unreleased $'### Fixed\n\n<!--\n- Fake commented entry.\n-->'
+    echo code > code.txt
+    git add CHANGELOG.md code.txt
+    git commit -q -m 'fix: comment bullet abuse'
+    set +e
+    ./scripts/check-changelog-contemporaneity.sh v0.1.0 >"$tmp/commentbullet.out" 2>&1
+    rc=$?
+    set -e
+    [ "$rc" -ne 0 ] || { echo 'selftest FAIL: commented bullet passed' >&2; cat "$tmp/commentbullet.out" >&2; return 1; }
+
+    setup_repo "$tmp/indentedbullet"
+    insert_after_unreleased $'### Fixed\n\n    - Fake indented-code entry.'
+    echo code > code.txt
+    git add CHANGELOG.md code.txt
+    git commit -q -m 'fix: indented bullet abuse'
+    set +e
+    ./scripts/check-changelog-contemporaneity.sh v0.1.0 >"$tmp/indentedbullet.out" 2>&1
+    rc=$?
+    set -e
+    [ "$rc" -ne 0 ] || { echo 'selftest FAIL: indented-code bullet passed' >&2; cat "$tmp/indentedbullet.out" >&2; return 1; }
+
+    # 25. Every subsection in a new release is validated, not only the first:
+    # a copied old-release bullet cannot hide behind a genuine first section.
+    setup_repo "$tmp/latersubsectioncopy"
+    python3 - <<'PYLATER'
+from pathlib import Path
+Path("CHANGELOG.md").write_text("""# Changelog
+
+## [Unreleased]
+
+## [0.2.0] - 2026-02-02
+
+### Fixed
+
+- New substantive entry.
+
+### Upgrade impact
+
+- Existing release bullet.
+
+## [0.1.0] - 2026-01-01
+
+### Fixed
+
+- Existing release bullet.
+""")
+PYLATER
+    echo code > code.txt
+    git add CHANGELOG.md code.txt
+    git commit -q -m 'fix: later subsection copy abuse'
+    set +e
+    ./scripts/check-changelog-contemporaneity.sh v0.1.0 >"$tmp/latersubsectioncopy.out" 2>&1
+    rc=$?
+    set -e
+    [ "$rc" -ne 0 ] || { echo 'selftest FAIL: later-subsection copied bullet passed' >&2; cat "$tmp/latersubsectioncopy.out" >&2; return 1; }
+
+    # 26. Without any release tag the base is ambiguous and must fail closed.
     mkdir "$tmp/notag"
     copy_gate "$tmp/notag"
     cd "$tmp/notag"

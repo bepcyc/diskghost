@@ -102,8 +102,59 @@ def significant_kind(line: str) -> str | None:
     return None
 
 
+def fence_marker(line: str) -> tuple[str, int] | None:
+    match = re.match(r"^ {0,3}(`{3,}|~{3,})", line)
+    if not match:
+        return None
+    marker = match.group(1)
+    return marker[0], len(marker)
+
+
+def markdown_visible_lines(lines: list[str]) -> set[int]:
+    """Return 1-based lines that can carry rendered Markdown prose/headings.
+
+    This is intentionally conservative rather than a complete Markdown parser:
+    fenced code, HTML comments, and indented code never count as changelog
+    evidence. Two-space list continuations remain visible; four-space/tab
+    indented code does not.
+    """
+    visible: set[int] = set()
+    in_fence = False
+    fence_char = ""
+    fence_len = 0
+    in_html_comment = False
+    for idx, line in enumerate(lines, 1):
+        marker = fence_marker(line)
+        if in_fence:
+            if marker and marker[0] == fence_char and marker[1] >= fence_len:
+                in_fence = False
+            continue
+        if in_html_comment:
+            if "-->" in line:
+                in_html_comment = False
+            continue
+        if marker:
+            in_fence = True
+            fence_char, fence_len = marker
+            continue
+        comment_start = line.find("<!--")
+        if comment_start != -1:
+            if line.find("-->", comment_start + 4) == -1:
+                in_html_comment = True
+            continue
+        if line.startswith("    ") or line.startswith("\t"):
+            continue
+        visible.add(idx)
+    return visible
+
+
 def heading_sections(lines: list[str]) -> list[tuple[int, str]]:
-    return [(idx, title) for idx, line in enumerate(lines, 1) if (title := release_heading(line)) is not None]
+    visible = markdown_visible_lines(lines)
+    return [
+        (idx, title)
+        for idx, line in enumerate(lines, 1)
+        if idx in visible and (title := release_heading(line)) is not None
+    ]
 
 
 def containing_heading(headings: list[tuple[int, str]], line_no: int) -> str | None:
@@ -125,6 +176,10 @@ def nonempty_bullet(text: str) -> bool:
         and stripped[1].isspace()
         and bool(stripped[1:].strip())
     )
+
+
+def top_level_nonempty_bullet(text: str) -> bool:
+    return text.startswith("-") and nonempty_bullet(text)
 
 
 def normalized_line(text: str) -> str:
@@ -174,14 +229,14 @@ def preimage_unreleased_normalized_lines(commit: str) -> set[str]:
     return lines_out
 
 
-def bullet_content_line(lines: list[str], line_no: int) -> bool:
-    """True when a postimage line is a substantive bullet or continuation."""
-    if line_no < 1 or line_no > len(lines):
+def bullet_content_line(lines: list[str], line_no: int, visible: set[int]) -> bool:
+    """True when a visible postimage line is a substantive bullet or continuation."""
+    if line_no < 1 or line_no > len(lines) or line_no not in visible:
         return False
     text = lines[line_no - 1]
     if not text.strip():
         return False
-    if nonempty_bullet(text):
+    if top_level_nonempty_bullet(text):
         return True
     if not text.startswith((" ", "\t")):
         return False
@@ -189,7 +244,9 @@ def bullet_content_line(lines: list[str], line_no: int) -> bool:
         candidate = lines[previous]
         if not candidate.strip():
             return False
-        if nonempty_bullet(candidate):
+        if previous + 1 not in visible:
+            return False
+        if top_level_nonempty_bullet(candidate):
             return True
         if candidate.startswith("##") or candidate.startswith("###"):
             return False
@@ -225,12 +282,13 @@ def meaningful_changelog_evidence(commit: str, diff: str) -> bool:
         return False
     unreleased_line = headings[unreleased_idx][0]
     unreleased_end = headings[unreleased_idx + 1][0] if unreleased_idx + 1 < len(headings) else len(postimage) + 1
+    visible = markdown_visible_lines(postimage)
 
     existing = preimage_normalized_lines(commit)
     for line_no, text in additions:
         if normalized_line(text) in existing:
             continue
-        if unreleased_line < line_no < unreleased_end and bullet_content_line(postimage, line_no):
+        if unreleased_line < line_no < unreleased_end and bullet_content_line(postimage, line_no, visible):
             return True
 
     added_release_headings = [
@@ -256,16 +314,17 @@ def meaningful_changelog_evidence(commit: str, diff: str) -> bool:
         subsection_has_bullet = False
         saw_bullet = False
         all_bullets_valid = True
-        for post_line in postimage[heading_line:]:
-            if release_heading(post_line) is not None:
+        for offset, post_line in enumerate(postimage[heading_line:], heading_line + 1):
+            if release_heading(post_line) is not None and offset in visible:
                 break
+            if offset not in visible:
+                continue
             if post_line.startswith("### "):
                 if in_subsection and subsection_has_bullet:
                     section_valid = True
-                    break
                 in_subsection = True
                 subsection_has_bullet = False
-            elif in_subsection and nonempty_bullet(post_line):
+            elif in_subsection and top_level_nonempty_bullet(post_line):
                 subsection_has_bullet = True
                 saw_bullet = True
                 normalized = normalized_line(post_line)
@@ -274,6 +333,37 @@ def meaningful_changelog_evidence(commit: str, diff: str) -> bool:
         if (section_valid or (in_subsection and subsection_has_bullet)) and saw_bullet and all_bullets_valid:
             return True
     return False
+
+
+def release_section_valid(version: str) -> bool:
+    """Validate a tagged release section with the same Markdown visibility rules."""
+    try:
+        lines = open(CHANGELOG, encoding="utf-8").read().splitlines()
+    except OSError:
+        return False
+    visible = markdown_visible_lines(lines)
+    headings = heading_sections(lines)
+    matches = [idx for idx, (line_no, title) in enumerate(headings) if title == version]
+    if len(matches) != 1:
+        return False
+    idx = matches[0]
+    start_line = headings[idx][0]
+    end_line = headings[idx + 1][0] if idx + 1 < len(headings) else len(lines) + 1
+    section_valid = False
+    in_subsection = False
+    subsection_has_bullet = False
+    for line_no in range(start_line + 1, end_line):
+        if line_no not in visible:
+            continue
+        line = lines[line_no - 1]
+        if line.startswith("### ") and line[4:].strip():
+            if in_subsection and subsection_has_bullet:
+                section_valid = True
+            in_subsection = True
+            subsection_has_bullet = False
+        elif in_subsection and top_level_nonempty_bullet(line):
+            subsection_has_bullet = True
+    return section_valid or (in_subsection and subsection_has_bullet)
 
 
 def commit_parents(commit: str) -> list[str]:
@@ -364,8 +454,10 @@ def newest_release_tag() -> str | None:
 
 
 def main(argv: list[str]) -> int:
+    if len(argv) == 3 and argv[1] == "--validate-release-section":
+        return 0 if release_section_valid(argv[2]) else 1
     if len(argv) > 2:
-        print("usage: check_changelog_contemporaneity.py [<base-release-tag>]", file=sys.stderr)
+        print("usage: check_changelog_contemporaneity.py [<base-release-tag>] | check_changelog_contemporaneity.py --validate-release-section <version>", file=sys.stderr)
         return 2
     base = argv[1] if len(argv) == 2 else newest_release_tag()
     if not base:
