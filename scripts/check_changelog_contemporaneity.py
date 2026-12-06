@@ -145,9 +145,15 @@ def meaningful_changelog_evidence(commit: str, diff: str) -> bool:
         return False
     postimage = shown.stdout.splitlines()
     headings = heading_sections(postimage)
+    unreleased_positions = [idx for idx, (_, title) in enumerate(headings) if title == "Unreleased"]
+    if len(unreleased_positions) != 1:
+        return False
+    unreleased_idx = unreleased_positions[0]
+    unreleased_line = headings[unreleased_idx][0]
+    unreleased_end = headings[unreleased_idx + 1][0] if unreleased_idx + 1 < len(headings) else len(postimage) + 1
 
     for line_no, text in additions:
-        if containing_heading(headings, line_no) == "Unreleased" and bullet_content_line(postimage, line_no):
+        if unreleased_line < line_no < unreleased_end and bullet_content_line(postimage, line_no):
             return True
 
     added_release_headings = [
@@ -157,6 +163,9 @@ def meaningful_changelog_evidence(commit: str, diff: str) -> bool:
     ]
     for heading_line, title in added_release_headings:
         assert title is not None
+        next_heading_line = headings[unreleased_idx + 1][0] if unreleased_idx + 1 < len(headings) else None
+        if heading_line != next_heading_line:
+            continue
         # Release preparation often inserts only the new heading above entries
         # that already existed under Unreleased. That is valid evidence when the
         # resulting postimage section is coherent; an empty or misplaced heading

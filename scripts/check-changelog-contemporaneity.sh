@@ -199,7 +199,32 @@ PYINSERT
     set -e
     [ "$rc" -ne 0 ] || { echo 'selftest FAIL: bullet in old release section passed' >&2; return 1; }
 
-    # 10. Release preparation passes when the same patch adds a semantic release
+    # 10. Misplaced structure is not evidence: a duplicate Unreleased section
+    # or a release heading inserted inside an old release must not reuse old
+    # bullets as proof of a new entry.
+    setup_repo "$tmp/duplicateunreleased"
+    printf '\n## [Unreleased]\n\n### Fixed\n\n- Bottom duplicate entry.\n' >> CHANGELOG.md
+    echo code > code.txt
+    git add CHANGELOG.md code.txt
+    git commit -q -m 'fix: duplicate unreleased abuse'
+    set +e
+    ./scripts/check-changelog-contemporaneity.sh v0.1.0 >"$tmp/duplicateunreleased.out" 2>&1
+    rc=$?
+    set -e
+    [ "$rc" -ne 0 ] || { echo 'selftest FAIL: duplicate Unreleased passed' >&2; return 1; }
+
+    setup_repo "$tmp/misplacedrelease"
+    sed -i '/^### Fixed$/i## [0.2.0] - 2026-01-02' CHANGELOG.md
+    echo code > code.txt
+    git add CHANGELOG.md code.txt
+    git commit -q -m 'fix: misplaced release heading abuse'
+    set +e
+    ./scripts/check-changelog-contemporaneity.sh v0.1.0 >"$tmp/misplacedrelease.out" 2>&1
+    rc=$?
+    set -e
+    [ "$rc" -ne 0 ] || { echo 'selftest FAIL: misplaced release heading passed' >&2; return 1; }
+
+    # 12. Release preparation passes when the same patch adds a semantic release
     # heading and structured content beneath that exact heading.
     setup_repo "$tmp/releaseprep"
     insert_after_unreleased $'## [0.2.0] - 2026-01-02\n\n### Fixed\n\n- Prepared release entry.'
@@ -212,7 +237,7 @@ PYINSERT
         return 1
     }
 
-    # 11. Real release preparation may add only the semantic heading above
+    # 13. Real release preparation may add only the semantic heading above
     # already-written Unreleased entries; the resulting section must be
     # coherent in the postimage.
     setup_repo "$tmp/headingonlyrelease"
@@ -230,7 +255,7 @@ PYINSERT
         return 1
     }
 
-    # 12. An empty semantic heading is not evidence.
+    # 14. An empty semantic heading is not evidence.
     setup_repo "$tmp/emptyreleaseheading"
     insert_after_unreleased $'## [0.2.0] - 2026-01-02'
     echo release > release.txt
@@ -242,7 +267,7 @@ PYINSERT
     set -e
     [ "$rc" -ne 0 ] || { echo 'selftest FAIL: empty release heading passed' >&2; return 1; }
 
-    # 13. A clean merge introduces no extra content; the merged branch commits
+    # 15. A clean merge introduces no extra content; the merged branch commits
     # are checked individually, so the merge itself need not repeat evidence.
     setup_repo "$tmp/cleanmerge"
     git checkout -q -b side
@@ -261,7 +286,7 @@ PYINSERT
         return 1
     }
 
-    # 14. Manual/conflict-resolution content in a merge is real content and
+    # 16. Manual/conflict-resolution content in a merge is real content and
     # cannot hide behind --no-merges or the branch commits.
     setup_repo "$tmp/evilmerge"
     echo base > conflict.txt
@@ -290,7 +315,7 @@ PYINSERT
         return 1
     }
 
-    # 15. Octopus merges fail closed when not explicitly exempt because Git
+    # 17. Octopus merges fail closed when not explicitly exempt because Git
     # cannot produce a remerge diff for them and silent manual content is worse
     # than rejecting a rare merge shape.
     setup_repo "$tmp/octopusmerge"
@@ -319,7 +344,7 @@ PYINSERT
         return 1
     }
 
-    # 16. Without any release tag the base is ambiguous and must fail closed.
+    # 18. Without any release tag the base is ambiguous and must fail closed.
     mkdir "$tmp/notag"
     copy_gate "$tmp/notag"
     cd "$tmp/notag"

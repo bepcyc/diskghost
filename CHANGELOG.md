@@ -15,7 +15,9 @@ change set as the code they describe.
   Octopus merges fail closed unless explicitly exempt because Git cannot prove
   their remerge diff. Bare subsection headings or unstructured prose do not
   count as entries: same-commit `Unreleased` evidence must be a real bullet or
-  a continuation inside a bullet block. Clean two-parent
+  a continuation inside a bullet block in the single canonical top-level
+  `Unreleased` section. A release heading inserted inside an old release cannot
+  reuse that release's bullets as evidence. Clean two-parent
   merges carry no extra content and remain exempt because the merged commits
   are checked individually.
 
