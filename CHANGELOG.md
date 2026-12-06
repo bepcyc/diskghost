@@ -104,6 +104,11 @@ change set as the code they describe.
 - Repeat clicks on "Scan all" launch fresh rescans, and the X11 regression
   test calibrates clicks in content coordinates (#1692).
 
+### Schema and upgrade impact
+
+- No index schema or migration changes: existing v9 databases remain
+  compatible in place, and upgrading does not rewrite file or digest rows.
+
 ## [0.15.13] - 2026-12-01
 
 ### Fixed
